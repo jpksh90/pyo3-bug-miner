@@ -97,6 +97,9 @@ crates_io:
 # literal-only matching (no extra API calls).
 aliases:
   enabled: true
+  engine: tree_sitter                # tree_sitter (AST, scoped, module-aware) | regex (definitions patterns below)
+  fallback_to_regex: true            # tree-sitter missing or a file with syntax errors -> also run the regex engine (logged)
+  name_fallback: unique              # unresolved name -> the repo's only alias of that name (unique) or nothing (off)
   ref: commit_sha                    # commit_sha = commit recorded in stage 1; default_branch = branch head
   max_depth: 3                       # alias chains followed (A -> B -> Py<..>); cycles never resolve
   max_rust_files: 400                # Rust files scanned per repo (files under PyO3 crates first)
@@ -109,7 +112,30 @@ aliases:
   ignore_names: [Output, Target, Item, Self, Err]   # associated types etc.; never treated as aliases
   exclude_path_regexes: ["(^|/)target/", "(^|/)vendor/"]   # Rust files skipped when scanning
   comment_regexes: ["//[^\\n]*", "/\\*.*?\\*/"]               # stripped (DOTALL) before parsing definitions
-  # Definition patterns. Each regex needs named groups `alias` and `rhs`; `scope_regex` (optional) first selects the
+  # Grammar and node vocabulary for the tree_sitter engine (node kinds / field names of the tree-sitter-rust grammar).
+  tree_sitter:
+    language_module: tree_sitter_rust
+    language_function: language
+    canonical_crates: [pyo3]         # crates whose items (Py, Bound, ...) are the canonical names above
+    module_roots: [src]              # directory name that roots a crate's module tree (file path -> module path)
+    crate_root_stems: [lib, main]    # file stems that are the module root itself
+    mod_file_stem: mod               # mod.rs stands for its directory module
+    path_keywords: {crate: crate, self: self, super: super, self_type: Self}
+    fields: {name: name, type: type, path: path, alias: alias, list: list, argument: argument, body: body}
+    kinds:
+      scope: {mod_item: module, function_item: function, impl_item: impl, trait_item: impl}   # node kind -> scope kind
+      type_alias: [type_item]
+      newtype: [struct_item]
+      newtype_body: [ordered_field_declaration_list]
+      use_declaration: [use_declaration]
+      use_as: [use_as_clause]
+      use_list: [use_list]
+      scoped_use_list: [scoped_use_list]
+      use_wildcard: [use_wildcard]
+      path: [scoped_identifier, scoped_type_identifier]
+      name: [identifier, type_identifier, crate, self, super]
+      skip: [lifetime, visibility_modifier, attribute_item, line_comment, block_comment]
+  # Definition patterns (regex engine). Each regex needs named groups `alias` and `rhs`; `scope_regex` (optional) first selects the
   # text the regex is searched in (e.g. whole `use ...;` statements).
   definitions:
     - name: type_alias               # type Handle<T> = Py<T>;
@@ -274,6 +300,20 @@ stage3:
   short_id_length: 8                 # length of the commit-SHA prefix used as {ref} for commits
   diff_changed_prefixes: ["+", "-"]  # first characters of diff lines that count as changed lines
   diff_header_prefixes: ["+++", "---"]   # diff file-header lines that are not changes
+  # AST-based binding detection: attribute_item nodes in the changed Rust lines (parsed as a fragment) are mapped to
+  # the binding markers below, so `#[pyo3::pyclass]` or `#[cfg_attr(x, pyclass)]` count like `#[pyclass`.
+  ast_binding:
+    enabled: true
+    attribute_kinds: [attribute_item]
+    identifier_kinds: [identifier]
+    attribute_markers:               # identifier inside an attribute -> binding marker it counts as (must be in binding_rust_markers)
+      pyclass: "#[pyclass"
+      pyfunction: "#[pyfunction"
+      pymethods: "#[pymethods"
+      pymodule: "#[pymodule"
+      pyo3: "#[pyo3"
+      FromPyObject: "#[derive(FromPyObject"
+      IntoPyObject: "#[derive(IntoPyObject"
   binding_rust_markers:              # changed Rust lines containing any of these indicate binding code (substring match)
     - "#[pyclass"
     - "#[pyfunction"

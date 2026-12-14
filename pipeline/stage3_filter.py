@@ -14,6 +14,7 @@ from typing import Any
 
 from . import schema
 from .aliases import AliasIndex, merge_via
+from .aliases_ast import AstUnavailable, binding_attribute_markers
 from .common import dir_for, fmt, get_logger, reason
 from .common.jsonl import read_jsonl, write_jsonl
 from .common.text import KeywordMatcher, write_csv
@@ -109,6 +110,23 @@ def changed_lines(cfg: dict[str, Any], patch: str) -> str:
     return "\n".join(l[1:] for l in patch.splitlines() if l.startswith(changed) and not l.startswith(headers))
 
 
+_warned_ast = False
+
+
+def _ast_markers(cfg: dict[str, Any], source: str) -> list[str]:
+    """Binding markers from attribute nodes of the changed lines; skipped (once-warned) when tree-sitter is unavailable."""
+    global _warned_ast
+    if not cfg["stage3"]["ast_binding"]["enabled"]:
+        return []
+    try:
+        return binding_attribute_markers(cfg, source)
+    except AstUnavailable as exc:
+        if not _warned_ast:
+            log.warning("stage3: AST binding detection skipped (%s)", exc)
+            _warned_ast = True
+        return []
+
+
 def evaluate_bug(cfg: dict[str, Any], bug: dict[str, Any], aliases: AliasIndex | None = None) -> tuple[str | None, dict[str, Any]]:
     """Return (exclusion reason | None, evidence). `aliases` expands marker/keyword matching to the repo's PyO3 aliases."""
     s3 = cfg["stage3"]
@@ -123,9 +141,12 @@ def evaluate_bug(cfg: dict[str, Any], bug: dict[str, Any], aliases: AliasIndex |
     bhits = {m for m in s3["binding_rust_markers"] if m in rust_changed}
     bvia = aliases.marker_hits(rust_changed, s3["binding_rust_markers"], "diff")
     bhits |= set(bvia)
+    via_ast = sorted(m for m in _ast_markers(cfg, rust_changed) if m in s3["binding_rust_markers"] and m not in bhits)
+    bhits |= set(via_ast)
     bhits = sorted(bhits)
     ev["binding_markers"] = bhits
     ev["binding_markers_via_alias"] = bvia
+    ev["binding_markers_via_ast"] = via_ast
     if not rust:
         return reason(cfg, "stage3", "no_rust"), ev
     if len(bhits) < s3["min_binding_hits"]:

@@ -125,6 +125,34 @@ def check_aliases(cfg: dict[str, Any]) -> list[Result]:
         for m in e["markers"]:
             if m not in marks:
                 out.append((WARN, "aliases.canonical", f"marker {m!r} (names {e['names']}) is in no stage2/stage3 marker list, so it never matches"))
+    out += check_tree_sitter(cfg)
+    return out
+
+
+def check_tree_sitter(cfg: dict[str, Any]) -> list[Result]:
+    """tree-sitter + grammar import, and every configured node kind / field name exists in the grammar."""
+    from .aliases_ast import AstUnavailable, language
+
+    a, ab = cfg["aliases"], cfg["stage3"]["ast_binding"]
+    if a["engine"] != "tree_sitter" and not ab["enabled"]:
+        return [(PASS, "aliases.engine", f"{a['engine']} (tree-sitter not used)")]
+    try:
+        lang = language(cfg)
+    except AstUnavailable as exc:
+        level = WARN if a["fallback_to_regex"] else FAIL
+        return [(level, "aliases.engine", f"{exc}" + ("; regex fallback will be used" if a["fallback_to_regex"] else ""))]
+    t = a["tree_sitter"]
+    kinds = set(t["kinds"]["scope"]) | set(ab["attribute_kinds"]) | set(ab["identifier_kinds"])
+    for k, v in t["kinds"].items():
+        if k != "scope":
+            kinds |= set(v)
+    bad = sorted(k for k in kinds if not lang.id_for_node_kind(k, True) and not lang.id_for_node_kind(k, False))
+    bad_f = sorted(f for f in t["fields"].values() if not lang.field_id_for_name(f))
+    out: list[Result] = [(PASS, "aliases.engine", f"{a['engine']}: grammar {t['language_module']} loaded, {len(kinds)} node kinds checked")]
+    if bad:
+        out.append((FAIL, "aliases.tree_sitter.kinds", f"node kinds not in the grammar: {bad}"))
+    if bad_f:
+        out.append((FAIL, "aliases.tree_sitter.fields", f"field names not in the grammar: {bad_f}"))
     return out
 
 

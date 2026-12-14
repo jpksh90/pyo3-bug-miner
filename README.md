@@ -29,7 +29,7 @@ All settings live in `config.yaml` (every key is validated on load; errors list 
 | `restart` | `stage_files` (outputs cleared per stage), `always_files`, `archive_dir`, `timestamp_format`, `archive_by_default` |
 | `cache` | `enabled`, `path`, `ttl_days` (`null` = never expire): persistent repository cache |
 | `github` | `token_env`, endpoints, timeouts/retries, rate-limit handling |
-| `aliases` | alias-aware matching: `enabled`, `ref`, `max_depth`, `definitions` (regexes for `type X = ..;`, `use .. as X;`, newtypes), `canonical` (PyO3 names → keywords/markers, `builtin` equivalences such as `PyObject`), `text_ignore_names`, `ignore_names`, `apply_to` |
+| `aliases` | alias-aware matching: `enabled`, `engine` (`tree_sitter` or `regex`), `fallback_to_regex`, `name_fallback`, `tree_sitter` (grammar, node kinds, field names, path keywords), `ref`, `max_depth`, `definitions` (regex-engine patterns for `type X = ..;`, `use .. as X;`, newtypes), `canonical` (PyO3 names → keywords/markers, `builtin` equivalences such as `PyObject`), `text_ignore_names`, `ignore_names`, `apply_to` |
 | `stage1` | `min_stars`, `last_commit_after`, `discovery.*` (crates.io, code search, repo search, `extra_repos` file with one `owner/name` per line; each source has `enabled`) |
 | `stage2` | `keywords` for issues/PRs/commits, closing-keyword regex, PyO3 file markers |
 | `stage3` | binding markers, boundary keywords, dedupe priority, exclusion reason texts |
@@ -43,6 +43,8 @@ All settings live in `config.yaml` (every key is validated on load; errors list 
 **LLM backend.** Set `stage4.model`, `stage4.base_url` and `stage4.api_key_env` (defaults: `gpt-4o`, `https://api.openai.com/v1`, `OPENAI_API_KEY`).
 
 Alias-aware matching: stage 2 scans each repo's Rust sources (at `aliases.ref`) for definitions such as `type Handle = Py<PyDict>;`, resolves them to the configured canonical names (chains up to `max_depth`, cycles ignored), caches the map per commit SHA in the repo cache, and then also matches alias names in text/diffs. Candidates record `matched_keywords_direct` and `matched_via_alias` (`{keyword: [aliases]}`). Set `aliases.enabled: false` for literal-only matching.
+
+With `aliases.engine: tree_sitter` (default) files are parsed with tree-sitter-rust: nested `use` groups, renames, globs, `pub use` re-exports, `type` aliases, tuple newtypes and impl associated types are resolved per lexical scope (module/fn/impl) and through `crate::`/`self::`/`super::` paths. Unparsable files, or a missing grammar, fall back to the regex engine with a logged warning (`fallback_to_regex`). The engine used is stored per repo in `repo_aliases.jsonl` and in `provenance.json`. Stage 3 also reads `#[pyclass]`-style attributes from changed lines via the AST (`stage3.ast_binding`, evidence `binding_markers_via_ast`). `doctor` checks that the grammar loads and that every configured node kind exists.
 
 ## Run
 

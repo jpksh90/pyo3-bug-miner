@@ -275,7 +275,7 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
         if ck.is_done(key):
             continue
         try:
-            amap = get_alias_map(cfg, gh, rcache, repo)
+            amap, ameta = get_alias_map(cfg, gh, rcache, repo)
             hit = rcache.get("stage2", repo["full_name"])
             if hit is not None:
                 recs = hit["candidates"]
@@ -286,8 +286,8 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
             log.error("stage2: %s failed (%s); will retry on resume", repo["full_name"], exc.status)
             continue
         append_jsonl(out_path, recs)
-        if amap:
-            append_jsonl(alias_path, [{"repo": repo["full_name"], "aliases": amap}])
+        if amap or ameta.get("parse_error_files"):
+            append_jsonl(alias_path, [{"repo": repo["full_name"], "aliases": amap, "meta": ameta}])
         ck.mark_done(key)
         log.info("stage2: [%d/%d] %s -> %d candidates", i, len(repos), repo["full_name"], len(recs))
     seen, rows = set(), []

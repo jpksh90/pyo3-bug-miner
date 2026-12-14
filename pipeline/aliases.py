@@ -1,5 +1,8 @@
 """Alias-aware PyO3 matching.
 
+Two engines (`aliases.engine`): `tree_sitter` (AST, scoped; see aliases_ast.py) and `regex` (definition patterns), with the
+regex engine as the logged fallback for unparsable files or a missing grammar.
+
 PyO3 types often hide behind local names (`type Handle = Py<PyDict>;`, `use pyo3::Bound as B;`, newtypes). This module
 scans a repository's Rust sources for such definitions, resolves them (transitively, up to aliases.max_depth, cycles never
 resolve) to the canonical PyO3 names configured in `aliases.canonical`, and exposes an `AliasIndex` that expands keyword
@@ -10,7 +13,10 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable
 
-from .common import GitHubClient, endpoint, fmt, rx
+from .aliases_ast import AstAliasGraph, AstUnavailable
+from .common import GitHubClient, endpoint, fmt, get_logger, rx
+
+log = get_logger()
 
 
 def _name_regex(cfg: dict[str, Any], names: Iterable[str]) -> re.Pattern[str] | None:
@@ -139,14 +145,58 @@ def merge_via(*items: dict[str, list[str]]) -> dict[str, list[str]]:
     return {k: sorted(v) for k, v in sorted(out.items())}
 
 
-def scan_repo(cfg: dict[str, Any], gh: GitHubClient, repo: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]]]:
-    """Fetch the repo's Rust sources at aliases.ref and return (ref, resolved alias map). Raises ApiError on transient failures."""
+def build_alias_map(cfg: dict[str, Any], sources: list[tuple[str, str]]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Alias map and meta (engine used, file counts) for [(path, source)] Rust files, per `aliases.engine`.
+
+    tree_sitter: AST graph; with `fallback_to_regex`, files that fail to parse cleanly (or all files when tree-sitter is
+    unavailable) are also scanned with the regex engine, with a logged warning. AST results win on name conflicts.
+    """
+    a = cfg["aliases"]
+    meta: dict[str, Any] = {"engine": a["engine"], "files_scanned": len(sources), "parse_error_files": 0, "regex_fallback_files": 0}
+    graph = None
+    if a["engine"] == "tree_sitter":
+        try:
+            graph = AstAliasGraph(cfg)
+        except AstUnavailable as exc:
+            if not a["fallback_to_regex"]:
+                raise
+            log.warning("tree-sitter unavailable (%s); falling back to the regex alias engine", exc)
+            meta["engine"] = "regex"
+    regex_files: list[tuple[str, str]] = []
+    if graph is None:
+        regex_files = sources
+    else:
+        for path, src in sources:
+            try:
+                clean = graph.add_file(path, src)
+            except Exception as exc:  # defensive: a parser crash must not lose the repo
+                log.warning("tree-sitter failed on %s (%s)", path, exc)
+                clean = False
+            if not clean:
+                meta["parse_error_files"] += 1
+                if a["fallback_to_regex"]:
+                    log.warning("syntax errors in %s; also scanning it with the regex engine", path)
+                    regex_files.append((path, src))
+    amap: dict[str, dict[str, Any]] = {}
+    if regex_files:
+        meta["regex_fallback_files"] = len(regex_files)
+        defs = [(al, rhs, path) for path, src in regex_files for al, rhs in extract_definitions(cfg, src)]
+        amap = {n: {**e, "engine": "regex"} for n, e in resolve(cfg, defs).items()}
+        if graph is not None:
+            meta["engine"] = "tree_sitter+regex"
+    if graph is not None:
+        amap.update(graph.export())
+    return amap, meta
+
+
+def scan_repo(cfg: dict[str, Any], gh: GitHubClient, repo: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]], dict[str, Any]]:
+    """Fetch the repo's Rust sources at aliases.ref and return (ref, alias map, meta). Raises ApiError on transient failures."""
     a = cfg["aliases"]
     name = repo["full_name"]
     ref = repo["commit_sha"] if a["ref"] == "commit_sha" else repo["default_branch"]
     tree = gh.get(endpoint(cfg, "github", "git_tree", repo=name, sha=ref), {"recursive": "1"})
     if tree["status"] >= 400 or not tree["data"]:
-        return ref, {}
+        return ref, {}, {"engine": a["engine"], "files_scanned": 0, "parse_error_files": 0, "regex_fallback_files": 0}
     exts = tuple(cfg["stage1"]["rust_extensions"])
     skip = [rx(p) for p in a["exclude_path_regexes"]]
     pyo3_dirs = [m.rsplit("/", 1)[0] + "/" for m in repo.get("pyo3_manifests", []) if "/" in m]
@@ -154,24 +204,26 @@ def scan_repo(cfg: dict[str, Any], gh: GitHubClient, repo: dict[str, Any]) -> tu
              if e.get("type") == "blob" and e["path"].endswith(exts) and (e.get("size") or 0) <= a["max_file_bytes"]
              and not any(p.search(e["path"]) for p in skip)]
     files.sort(key=lambda e: (not any(e["path"].startswith(d) for d in pyo3_dirs), e["path"]))
-    defs: list[tuple[str, str, str]] = []
+    sources: list[tuple[str, str]] = []
     for e in files[: a["max_rust_files"]]:
         raw = gh.get(endpoint(cfg, "github", "contents", repo=name, path=e["path"]), {"ref": ref},
                      accept=cfg["github"]["raw_accept_header"], as_text=True)
         if raw["status"] >= 400 or not raw["data"]:
             continue
-        defs += [(al, rhs, e["path"]) for al, rhs in extract_definitions(cfg, raw["data"])]
-    return ref, resolve(cfg, defs)
+        sources.append((e["path"], raw["data"]))
+    amap, meta = build_alias_map(cfg, sources)
+    return ref, amap, meta
 
 
-def get_alias_map(cfg: dict[str, Any], gh: GitHubClient, rcache: Any, repo: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Alias map for a repo, served from the repo cache when the cached entry is for the same commit SHA."""
+def get_alias_map(cfg: dict[str, Any], gh: GitHubClient, rcache: Any,
+                  repo: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """(alias map, meta) for a repo, served from the repo cache when the entry is for the same commit SHA."""
     if not cfg["aliases"]["enabled"]:
-        return {}
+        return {}, {"engine": "disabled"}
     ref = repo["commit_sha"] if cfg["aliases"]["ref"] == "commit_sha" else repo["default_branch"]
     hit = rcache.get("aliases", repo["full_name"])
     if hit is not None and hit.get("ref") == ref:
-        return hit["aliases"]
-    ref, amap = scan_repo(cfg, gh, repo)
-    rcache.put("aliases", repo["full_name"], {"ref": ref, "aliases": amap})
-    return amap
+        return hit["aliases"], hit.get("meta") or {"engine": "unknown"}
+    ref, amap, meta = scan_repo(cfg, gh, repo)
+    rcache.put("aliases", repo["full_name"], {"ref": ref, "aliases": amap, "meta": meta})
+    return amap, meta

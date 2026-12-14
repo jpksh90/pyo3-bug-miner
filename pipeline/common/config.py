@@ -150,6 +150,47 @@ def _restart_errors(cfg: dict[str, Any]) -> list[str]:
 ALIAS_REFS = ("commit_sha", "default_branch")
 
 
+ALIAS_ENGINES = ("tree_sitter", "regex")
+ALIAS_NAME_FALLBACKS = ("unique", "off")
+_TS_STR = ("language_module", "language_function", "mod_file_stem")
+_TS_STRLISTS = ("canonical_crates", "module_roots", "crate_root_stems")
+_TS_PATH_KW = ("crate", "self", "super", "self_type")
+_TS_FIELDS = ("name", "type", "path", "alias", "list", "argument", "body")
+_TS_KIND_LISTS = ("type_alias", "newtype", "newtype_body", "use_declaration", "use_as", "use_list", "scoped_use_list",
+                  "use_wildcard", "path", "name", "skip")
+
+
+def _strs(v: Any) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) and x for x in v)
+
+
+def _tree_sitter_errors(t: Any, cfg: dict[str, Any]) -> list[str]:
+    if not isinstance(t, dict):
+        return ["aliases.tree_sitter: expected a mapping"]
+    errs = [f"aliases.tree_sitter.{k}: expected non-empty string" for k in _TS_STR if not (isinstance(t.get(k), str) and t[k])]
+    errs += [f"aliases.tree_sitter.{k}: expected list of strings" for k in _TS_STRLISTS if not _strs(t.get(k))]
+    errs += [f"aliases.tree_sitter.path_keywords.{k}: expected non-empty string" for k in _TS_PATH_KW
+             if not (isinstance((t.get("path_keywords") or {}).get(k), str) and t["path_keywords"][k])]
+    errs += [f"aliases.tree_sitter.fields.{k}: expected non-empty string" for k in _TS_FIELDS
+             if not (isinstance((t.get("fields") or {}).get(k), str) and t["fields"][k])]
+    kinds = t.get("kinds") if isinstance(t.get("kinds"), dict) else {}
+    errs += [f"aliases.tree_sitter.kinds.{k}: expected list of node kinds" for k in _TS_KIND_LISTS if not _strs(kinds.get(k))]
+    scope = kinds.get("scope")
+    if not (isinstance(scope, dict) and scope and set(scope.values()) <= {"module", "function", "impl"}):
+        errs.append("aliases.tree_sitter.kinds.scope: expected mapping of node kind -> module|function|impl")
+    ab = _get(cfg, "stage3.ast_binding")
+    if not isinstance(ab, dict):
+        errs.append("missing required key stage3.ast_binding")
+    else:
+        if not isinstance(ab.get("enabled"), bool):
+            errs.append("stage3.ast_binding.enabled: expected bool")
+        errs += [f"stage3.ast_binding.{k}: expected list of strings" for k in ("attribute_kinds", "identifier_kinds") if not _strs(ab.get(k))]
+        am = ab.get("attribute_markers")
+        if not (isinstance(am, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in am.items())):
+            errs.append("stage3.ast_binding.attribute_markers: expected mapping of identifier -> binding marker")
+    return errs
+
+
 def _aliases_errors(cfg: dict[str, Any]) -> list[str]:
     errs: list[str] = []
     a = _get(cfg, "aliases")
@@ -188,6 +229,13 @@ def _aliases_errors(cfg: dict[str, Any]) -> list[str]:
                     continue
                 if key == "regex" and not {"alias", "rhs"} <= set(pat.groupindex):
                     errs.append(f"aliases.definitions[{i}].regex: needs named groups `alias` and `rhs`")
+    if a.get("engine") not in ALIAS_ENGINES:
+        errs.append(f"aliases.engine: must be one of {list(ALIAS_ENGINES)}")
+    if not isinstance(a.get("fallback_to_regex"), bool):
+        errs.append("aliases.fallback_to_regex: expected bool")
+    if a.get("name_fallback") not in ALIAS_NAME_FALLBACKS:
+        errs.append(f"aliases.name_fallback: must be one of {list(ALIAS_NAME_FALLBACKS)}")
+    errs += _tree_sitter_errors(a.get("tree_sitter"), cfg)
     canon = a.get("canonical")
     if isinstance(canon, list):
         for i, c in enumerate(canon):

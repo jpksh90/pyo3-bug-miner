@@ -13,6 +13,16 @@ from .common.jsonl import read_jsonl
 from .common.text import utcnow_iso
 
 
+def _alias_engine(cfg: dict[str, Any], interim: Any) -> dict[str, Any]:
+    path = interim / "repo_aliases.jsonl"
+    per_repo: dict[str, int] = {}
+    for r in read_jsonl(path) if path.exists() else []:
+        eng = (r.get("meta") or {}).get("engine", "unknown")
+        per_repo[eng] = per_repo.get(eng, 0) + 1
+    a = cfg["aliases"]
+    return {"configured": a["engine"], "fallback_to_regex": a["fallback_to_regex"], "repos_by_engine_used": per_repo}
+
+
 def git_info(root: Path | None = None) -> dict[str, Any]:
     root = root or Path(__file__).resolve().parent.parent
 
@@ -79,6 +89,7 @@ def write(cfg: dict[str, Any], run_info: dict[str, Any] | None = None) -> Path:
         },
         "repo_cache": {"enabled": cfg["cache"]["enabled"], "path": cfg["cache"]["path"], "ttl_days": cfg["cache"]["ttl_days"],
                        "per_stage": json.loads((interim / "cache_stats.json").read_text()) if (interim / "cache_stats.json").exists() else {}},
+        "alias_engine": _alias_engine(cfg, interim),
         "sampling": json.loads(s5.read_text()) if s5.exists() else None,
         "seed": cfg["stage5"]["seed"],
         "counts": compute_counts(cfg),
