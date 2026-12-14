@@ -185,15 +185,13 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
         refresh: bool = False, refresh_repos: tuple[str, ...] = ()) -> dict[str, int]:
     interim = dir_for(cfg, "interim")
     raw = dir_for(cfg, "raw")
-    cache = DiskCache(raw / "github")
-    gh = gh or GitHubClient(cfg, cache=cache)
+    gh = gh or GitHubClient(cfg)
     if crates is None:
         c = cfg["crates_io"]
         crates = HttpClient(
             c["api_url"], cache=DiskCache(raw / "crates_io"),
             headers={"User-Agent": cfg["github"]["user_agent"], "Accept": cfg["github"]["accept_header"]},
             min_interval=c["min_interval_seconds"], negative_statuses=cfg["github"]["negative_cache_statuses"],
-            retry_after_header=cfg["github"]["retry_after_header"],
         )
     cand_path, inc_path, exc_path = interim / "repos_candidates.jsonl", interim / "repos.jsonl", interim / "repos_excluded.jsonl"
     ck = Checkpoint(interim / "stage1.checkpoint.json", resume=resume)

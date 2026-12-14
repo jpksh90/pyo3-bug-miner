@@ -140,9 +140,17 @@ def main(argv: list[str] | None = None) -> int:
         from . import doctor
 
         return doctor.main(["--config", args.config] + (["--offline"] if args.offline else []))
-    from .common import load_config
+    from .common import ConfigError, load_config
 
     cfg = load_config(args.config)
+    try:
+        return _dispatch(cmd, cfg, args)
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _dispatch(cmd: str, cfg: dict[str, Any], args: argparse.Namespace) -> int:
     if cmd == "restart":
         return restart_cmd(cfg, args)
     if cmd == "run":

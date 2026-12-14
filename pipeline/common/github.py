@@ -1,4 +1,4 @@
-"""HTTP/GitHub clients: token from env (never logged), primary+secondary rate-limit backoff, raw-response disk cache."""
+"""HTTP clients: crates.io via requests (disk-cached); GitHub via the githubkit SDK."""
 from __future__ import annotations
 
 import os
@@ -7,6 +7,9 @@ import time
 from typing import Any, Callable, Iterable
 
 import requests
+from githubkit import GitHub
+from githubkit.exception import GitHubException, RequestFailed
+from githubkit.retry import RetryChainDecision, RetryRateLimit, RetryServerError
 
 from .cache import DiskCache, cache_key
 from .config import endpoint
@@ -160,72 +163,58 @@ class HttpClient:
         return self.request("GET", path, params=params, **kw)
 
 
-class GitHubClient(HttpClient):
-    def __init__(self, cfg: dict[str, Any], cache: DiskCache | None = None, **kw: Any):
+class GitHubClient:
+    """GitHub access through the githubkit SDK (auth, retry on rate limits and 5xx, timeouts).
+
+    Keeps a small dict-returning surface (`get`, `paginate`, `graphql`) so the pipeline stages work on plain JSON.
+    No response caching: every call goes to the API.
+    """
+
+    def __init__(self, cfg: dict[str, Any], transport: Any = None, token: str | None = None):
         g = cfg["github"]
-        token = os.environ.get(g["token_env"], "")
-        headers = {
-            "Accept": g["accept_header"],
-            "X-GitHub-Api-Version": g["api_version"],
-            "User-Agent": g["user_agent"],
-        }
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        else:
+        token = os.environ.get(g["token_env"], "") if token is None else token
+        if not token:
             log.warning("%s is not set; unauthenticated GitHub access is heavily rate limited", g["token_env"])
         self.has_token = bool(token)
-        kw.setdefault("max_retries", g["max_retries"])
-        kw.setdefault("backoff_base", g["backoff_base_seconds"])
-        kw.setdefault("backoff_max", g["backoff_max_seconds"])
-        kw.setdefault("timeout", g["timeout_seconds"])
-        kw.setdefault("negative_statuses", g["negative_cache_statuses"])
-        kw.setdefault("retry_after_header", g["retry_after_header"])
-        super().__init__(g["api_url"], cache=cache, headers=headers, **kw)
+        retries = g["max_retries"]
+        self._gh = GitHub(
+            token or None, base_url=g["api_url"], user_agent=g["user_agent"], timeout=g["timeout_seconds"],
+            transport=transport, http_cache=False,
+            auto_retry=RetryChainDecision(RetryRateLimit(retries), RetryServerError(retries)),
+        )
+        self.cfg = cfg
+        self.base_headers = {"Accept": g["accept_header"], "X-GitHub-Api-Version": g["api_version"]}
         self.graphql_url = g["graphql_url"]
         self.per_page = g["per_page"]
-        self.min_remaining = g["min_remaining_before_sleep"]
-        self.cfg = cfg
-        self._rate_limit_statuses = set(g["rate_limit_statuses"])
-        self._secondary_markers = [m.lower() for m in g["secondary_limit_markers"]]
-        self._remaining: int | None = None
-        self._reset: float | None = None
+        self._negative = set(g["negative_cache_statuses"])
+        self.stats = {"requests": 0}
 
-    def _after_response(self, resp: Any) -> None:
-        # Primary limit: pause proactively so we never burn into a 403.
+    def request(self, method: str, path: str, params: dict[str, Any] | None = None, json_body: Any = None,
+                accept: str | None = None, as_text: bool = False) -> dict[str, Any]:
+        """Returns {"status", "data", "link"}. Deterministic client errors (404, 410, ...) return data=None;
+        anything else that fails after the SDK's retries raises ApiError."""
+        headers = dict(self.base_headers)
+        if accept:
+            headers["Accept"] = accept
+        self.stats["requests"] += 1
         try:
-            rem = resp.headers.get("X-RateLimit-Remaining")
-            rst = resp.headers.get("X-RateLimit-Reset")
-            self._remaining = int(rem) if rem is not None else None
-            self._reset = float(rst) if rst is not None else None
-        except (TypeError, ValueError):
-            self._remaining = self._reset = None
-        if self._remaining is not None and self._remaining <= self.min_remaining and self._reset:
-            wait = self._reset - self._clock() + 1
-            if wait > 0 and resp.status_code < 400:
-                wait = min(self.backoff_max, wait)
-                log.warning("primary rate limit nearly exhausted; sleeping %.0fs", wait)
-                self.stats["sleeps"] += 1
-                self._sleep(wait)
+            resp = self._gh.request(method, path, params=params, json=json_body, headers=headers)
+        except RequestFailed as exc:
+            status = exc.response.status_code
+            if status in self._negative:
+                return {"status": status, "data": None, "link": None}
+            raise ApiError(status, str(exc.request.url), exc.response.text) from exc
+        except GitHubException as exc:
+            raise ApiError(0, path, f"{type(exc).__name__}: {exc}") from exc
+        raw = resp.raw_response
+        try:
+            data = raw.text if as_text else raw.json()
+        except ValueError:
+            data = None
+        return {"status": raw.status_code, "data": data, "link": raw.headers.get("Link")}
 
-    def _wait_seconds(self, resp: Any, attempt: int) -> float | None:
-        status = resp.status_code
-        if status in self._rate_limit_statuses:
-            body = ""
-            try:
-                body = resp.text.lower()
-            except Exception:
-                pass
-            rem = resp.headers.get("X-RateLimit-Remaining")
-            if rem == "0" and resp.headers.get("X-RateLimit-Reset"):
-                return min(self.backoff_max, max(1.0, float(resp.headers["X-RateLimit-Reset"]) - self._clock() + 1))
-            if resp.headers.get(self.retry_after_header) or any(m in body for m in self._secondary_markers) or status == 429:
-                return self._retry_after(resp, attempt)
-            return None  # genuine 403 (permissions) -> surface as error
-        return super()._wait_seconds(resp, attempt)
-
-    # ------------------------------------------------------------------
-    def endpoint(self, name: str, **kw: Any) -> str:
-        return endpoint(self.cfg, "github", name, **kw)
+    def get(self, path: str, params: dict[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
+        return self.request("GET", path, params=params, **kw)
 
     def paginate(self, path: str, params: dict[str, Any] | None = None, max_pages: int | None = None,
                  list_key: str | None = None):
@@ -250,6 +239,7 @@ class GitHubClient(HttpClient):
             url = parse_next_link(res["link"])
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Returns the full response body. Partial results (e.g. one NOT_FOUND repo in a batch) are not errors."""
         res = self.request("POST", self.graphql_url, json_body={"query": query, "variables": variables or {}})
         data = res["data"] or {}
         if data.get("errors") and not data.get("data"):

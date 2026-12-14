@@ -55,18 +55,12 @@ github:
   accept_header: application/vnd.github+json
   raw_accept_header: application/vnd.github.raw+json   # used to download file contents as text
   api_version: "2022-11-28"          # X-GitHub-Api-Version header
-  max_retries: 6
-  backoff_base_seconds: 2
-  backoff_max_seconds: 900
-  min_remaining_before_sleep: 5
+  max_retries: 6                     # SDK retries on rate limits and 5xx
   timeout_seconds: 60
   per_page: 100
   graphql_batch_size: 25
   search_result_cap: 1000            # GitHub search returns at most this many results per query
-  negative_cache_statuses: [404, 409, 410, 422, 451]   # deterministic client errors that are cached, not raised
-  rate_limit_statuses: [403, 429]    # statuses that may signal a rate limit
-  retry_after_header: Retry-After
-  secondary_limit_markers: ["secondary rate limit", "abuse"]   # response-body markers of the secondary limit
+  negative_cache_statuses: [404, 409, 410, 422, 451]   # deterministic client errors returned as 'no data' instead of raised
   endpoints:                         # REST paths relative to api_url; {placeholders} are filled by the code
     rate_limit: rate_limit
     git_tree: "repos/{repo}/git/trees/{sha}"

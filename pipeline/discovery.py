@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import schema
-from .common import ApiError, GitHubClient, HttpClient, endpoint, fmt, get_logger, rx
+from .common import ApiError, ConfigError, GitHubClient, HttpClient, endpoint, fmt, get_logger, rx
 
 log = get_logger()
 
@@ -87,6 +87,8 @@ def discover_code_search(cfg: dict[str, Any], gh: GitHubClient) -> Found:
                     if name:
                         _add(out, name, {"source": schema.SRC_CODE_SEARCH, "query": q})
             except ApiError as exc:
+                if exc.status == 401:  # bad/expired token: every remaining query would fail the same way
+                    raise ConfigError(f"GitHub rejected the token for code search (HTTP 401); check ${cfg['github']['token_env']}") from exc
                 log.warning("code search failed for %r: %s", full_q, exc)
     return out
 
@@ -188,6 +190,10 @@ def merge_candidates(*sets: Found) -> list[dict[str, Any]]:
 
 
 def discover_all(cfg: dict[str, Any], gh: GitHubClient, crates: HttpClient) -> list[dict[str, Any]]:
+    if enabled(cfg, "code_search") and not getattr(gh, "has_token", True):
+        env = cfg["github"]["token_env"]
+        raise ConfigError(f"stage1: code search requires an authenticated GitHub token but ${env} is not set. "
+                          f"Export {env}, or set stage1.discovery.code_search.enabled to false.")
     sets: list[Found] = []
     for name, fn in (("crates_io", lambda: discover_crates_io(cfg, crates)),
                      ("code_search", lambda: discover_code_search(cfg, gh)),

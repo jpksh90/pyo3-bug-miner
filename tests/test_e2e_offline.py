@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from pipeline import provenance, stage1_repos, stage2_mine, stage3_filter, stage4_classify, stage5_validate
+from tests.transport import transport_for
 from pipeline.common import DiskCache, GitHubClient, HttpClient, read_jsonl
 from tests.test_common import Resp
 
@@ -55,9 +56,11 @@ ISSUES = [
 class FakeWorld:
     def __init__(self):
         self.calls = 0
+        self.paths = []
 
     def request(self, method, url, params=None, json=None, headers=None, timeout=None):
         self.calls += 1
+        self.paths.append(url.split("/", 3)[-1])
         params = params or {}
         if url == "https://crates.io/api/v1/crates/pyo3/reverse_dependencies":
             return Resp(200, {"dependencies": [{"version_id": 1, "req": "^0.22"}, {"version_id": 2, "req": "^0.21"}],
@@ -123,7 +126,7 @@ class FakeLLM:
 
 def run_all(cfg, resume=False, llm=None):
     world = FakeWorld()
-    gh = GitHubClient(cfg, cache=DiskCache(Path(cfg["paths"]["raw_dir"]) / "github"), session=world, sleep=lambda s: None)
+    gh = GitHubClient(cfg, transport=transport_for(world))
     crates = HttpClient(cfg["crates_io"]["api_url"], cache=DiskCache(Path(cfg["paths"]["raw_dir"]) / "crates"), session=world)
     out = {"s1": stage1_repos.run(cfg, resume, gh=gh, crates=crates), "s2": stage2_mine.run(cfg, resume, gh=gh),
            "s3": stage3_filter.run(cfg, resume), "s4": stage4_classify.run(cfg, resume, llm=llm or FakeLLM()),
@@ -180,7 +183,8 @@ def test_resume_skips_completed_work(cfg):
     counts, world = run_all(cfg, resume=True, llm=llm)
     assert llm.n == 0  # nothing reclassified
     assert counts["s4"]["classified"] == 2 and counts["s2"]["candidates"] == 4
-    assert world.calls == 0  # everything served from the raw cache / checkpoints
+    # per-repo work comes from checkpoints / the repo cache; only discovery searches are re-issued (no GitHub response cache)
+    assert world.paths and all(p.startswith(("search/code", "search/repositories")) for p in world.paths)
 
 
 def test_stage4_resumes_mid_run(cfg):

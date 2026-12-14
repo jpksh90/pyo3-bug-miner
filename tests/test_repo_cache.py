@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from pipeline import provenance, stage1_repos, stage2_mine
+from tests.transport import transport_for
 from pipeline.common import DiskCache, GitHubClient, HttpClient, RepoCache
 from pipeline.common.jsonl import read_jsonl
 from tests.test_e2e_offline import FakeWorld
@@ -26,7 +27,7 @@ def stages12(cfg, resume=False, **kw):
     """Run stages 1+2 with a fresh raw HTTP cache so only the repo cache can avoid network calls."""
     raw = Path(cfg["paths"]["raw_dir"]) / f"r{len(list(Path(cfg['paths']['raw_dir']).glob('r*'))) if Path(cfg['paths']['raw_dir']).exists() else 0}"
     world = Recorder()
-    gh = GitHubClient(cfg, cache=DiskCache(raw / "github"), session=world, sleep=lambda s: None)
+    gh = GitHubClient(cfg, transport=transport_for(world))
     crates = HttpClient(cfg["crates_io"]["api_url"], cache=DiskCache(raw / "crates"), session=world)
     s1 = stage1_repos.run(cfg, resume, gh=gh, crates=crates, **kw)
     s2 = stage2_mine.run(cfg, resume, gh=gh, **kw)

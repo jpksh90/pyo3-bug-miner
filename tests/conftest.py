@@ -21,3 +21,13 @@ def cfg(tmp_path):
     c["crates_io"]["min_interval_seconds"] = 0
     c["stage4"]["batch_size"] = 1
     return c
+
+
+@pytest.fixture(autouse=True)
+def _github_token(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token_not_real")
+
+
+@pytest.fixture
+def no_token(monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)

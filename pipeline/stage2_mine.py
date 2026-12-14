@@ -16,7 +16,7 @@ from typing import Any
 
 from . import schema
 from .aliases import AliasIndex, get_alias_map, merge_via
-from .common import Checkpoint, DiskCache, RepoCache, GitHubClient, ApiError, dir_for, endpoint, get_logger, rx
+from .common import Checkpoint, RepoCache, GitHubClient, ApiError, dir_for, endpoint, get_logger, rx
 from .common.jsonl import append_jsonl, read_jsonl, write_jsonl
 from .common.text import KeywordMatcher
 
@@ -261,7 +261,7 @@ class RepoMiner:
 def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None,
         refresh: bool = False, refresh_repos: tuple[str, ...] = ()) -> dict[str, int]:
     interim = dir_for(cfg, "interim")
-    gh = gh or GitHubClient(cfg, cache=DiskCache(dir_for(cfg, "raw") / "github"))
+    gh = gh or GitHubClient(cfg)
     repos = read_jsonl(interim / "repos.jsonl")
     out_path = interim / "candidates.jsonl"
     ck = Checkpoint(interim / "stage2.checkpoint.json", resume=resume)
