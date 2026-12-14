@@ -1,0 +1,278 @@
+"""Stage 2: mine candidate bug reports and fixes from each included repository.
+
+Per repository we collect
+  * closed issues and merged pull requests whose title / body / labels match the boundary keywords
+  * the fix commits linked to them (PR commits, closing commits, cross-referenced merged PRs)
+  * default-branch commits whose message matches a keyword and that touch PyO3 files
+and, for each candidate, the diff restricted to Rust files that use PyO3 and the Python files
+changed alongside them.
+
+Input:  data/interim/repos.jsonl      Output: data/interim/candidates.jsonl
+Checkpoint: after every repository.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from .common import Checkpoint, DiskCache, GitHubClient, ApiError, dir_for, get_logger
+from .common.jsonl import append_jsonl, read_jsonl, write_jsonl
+from .common.text import KeywordMatcher
+
+log = get_logger()
+
+CLOSING_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[\w.\-]+/[\w.\-]+)?#(\d+)", re.IGNORECASE)
+
+
+def closing_refs(text: str | None) -> list[int]:
+    return sorted({int(n) for n in CLOSING_RE.findall(text or "")})
+
+
+def pyo3_dirs(repo: dict[str, Any]) -> list[str]:
+    """Directories of non-root manifests that declare pyo3 directly."""
+    out = []
+    for m in repo.get("pyo3_manifests", []):
+        d = m.rsplit("/", 1)[0] if "/" in m else ""
+        if d:
+            out.append(d + "/")
+    return out
+
+
+def classify_file(cfg: dict[str, Any], repo: dict[str, Any], f: dict[str, Any]) -> str | None:
+    """Return 'rust' (uses PyO3), 'python', or None when the file is irrelevant."""
+    s1, s2 = cfg["stage1"], cfg["stage2"]
+    name = f.get("filename", "")
+    if name.endswith(tuple(s1["python_extensions"])):
+        return "python"
+    if name.endswith(tuple(s1["rust_extensions"])):
+        patch = f.get("patch") or ""
+        if any(m in patch for m in s2["pyo3_file_markers"]) or any(name.startswith(d) for d in pyo3_dirs(repo)):
+            return "rust"
+    return None
+
+
+def restrict_files(cfg: dict[str, Any], repo: dict[str, Any], files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    s2 = cfg["stage2"]
+    out, seen = [], set()
+    for f in files:
+        kind = classify_file(cfg, repo, f)
+        if not kind or f["filename"] in seen:
+            continue
+        seen.add(f["filename"])
+        patch = f.get("patch") or ""
+        out.append({
+            "filename": f["filename"], "language": kind, "status": f.get("status"),
+            "additions": f.get("additions"), "deletions": f.get("deletions"),
+            "patch": patch[: s2["max_diff_chars_per_file"]], "patch_truncated": len(patch) > s2["max_diff_chars_per_file"],
+        })
+        if len(out) >= s2["max_files_per_candidate"]:
+            break
+    # Rust PyO3 files are the anchor; Python files are kept as the code that calls the extension
+    return out
+
+
+class RepoMiner:
+    def __init__(self, cfg: dict[str, Any], gh: GitHubClient, repo: dict[str, Any]):
+        self.cfg, self.gh, self.repo = cfg, gh, repo
+        self.name = repo["full_name"]
+        self.matcher = KeywordMatcher(cfg["stage2"]["keywords"])
+        self.fields = set(cfg["stage2"]["match_fields"])
+        self._commit_cache: dict[str, dict[str, Any]] = {}
+        self._pr_cache: dict[int, dict[str, Any] | None] = {}
+
+    # -- helpers -----------------------------------------------------------
+    def match(self, title: str, body: str, labels: list[str]) -> list[str]:
+        hits: list[str] = []
+        parts = []
+        if "title" in self.fields:
+            parts.append(title)
+        if "body" in self.fields:
+            parts.append(body)
+        if "labels" in self.fields:
+            parts.append(" ".join(labels))
+        for k in self.matcher.matches("\n".join(parts)):
+            if k not in hits:
+                hits.append(k)
+        return hits
+
+    def commit(self, sha: str) -> dict[str, Any] | None:
+        if sha not in self._commit_cache:
+            r = self.gh.get(f"repos/{self.name}/commits/{sha}")
+            self._commit_cache[sha] = r["data"] if r["status"] < 400 else None  # type: ignore[assignment]
+        return self._commit_cache[sha]
+
+    def pr(self, number: int) -> dict[str, Any] | None:
+        if number not in self._pr_cache:
+            r = self.gh.get(f"repos/{self.name}/pulls/{number}")
+            self._pr_cache[number] = r["data"] if r["status"] < 400 else None
+        return self._pr_cache[number]
+
+    def pr_files(self, number: int) -> list[dict[str, Any]]:
+        return list(self.gh.paginate(f"repos/{self.name}/pulls/{number}/files"))
+
+    def pr_commits(self, number: int) -> list[dict[str, Any]]:
+        return list(self.gh.paginate(f"repos/{self.name}/pulls/{number}/commits"))
+
+    def commit_files(self, sha: str) -> list[dict[str, Any]]:
+        c = self.commit(sha)
+        return (c or {}).get("files", []) or []
+
+    def base_record(self, kind: str, ident: str, url: str) -> dict[str, Any]:
+        return {
+            "id": f"{self.name}#{kind}-{ident}", "repo": self.name, "kind": kind, "url": url,
+            "repo_commit_sha_at_mining": self.repo["commit_sha"],
+        }
+
+    # -- issues & PRs -------------------------------------------------------
+    def mine_items(self) -> list[dict[str, Any]]:
+        s2 = self.cfg["stage2"]
+        out: list[dict[str, Any]] = []
+        n = 0
+        for it in self.gh.paginate(f"repos/{self.name}/issues", {"state": "closed", "sort": "created", "direction": "asc"}):
+            labels = [l["name"] if isinstance(l, dict) else str(l) for l in it.get("labels", [])]
+            title, body = it.get("title") or "", it.get("body") or ""
+            is_pr = "pull_request" in it
+            if is_pr:
+                if not (it.get("pull_request") or {}).get("merged_at"):
+                    continue
+            elif s2["skip_not_planned_issues"] and it.get("state_reason") == "not_planned":
+                continue
+            hits = self.match(title, body, labels)
+            if not hits:
+                continue
+            n += 1
+            if s2["max_items_per_repo"] and n > s2["max_items_per_repo"]:
+                break
+            rec = self.mine_pr(it, labels, hits) if is_pr else self.mine_issue(it, labels, hits)
+            out.append(rec)
+        return out
+
+    def mine_pr(self, it: dict[str, Any], labels: list[str], hits: list[str]) -> dict[str, Any]:
+        num = it["number"]
+        rec = self.base_record("pr", str(num), it["html_url"])
+        shas = [c["sha"] for c in self.pr_commits(num)]
+        pr = self.pr(num) or {}
+        if pr.get("merge_commit_sha"):
+            shas.append(pr["merge_commit_sha"])
+        files = restrict_files(self.cfg, self.repo, self.pr_files(num))
+        rec.update({
+            "number": num, "title": it.get("title"), "body": it.get("body") or "", "labels": labels,
+            "created_at": it.get("created_at"), "closed_at": it.get("closed_at"),
+            "merged_at": (it.get("pull_request") or {}).get("merged_at"),
+            "matched_keywords": hits, "linked_shas": sorted(set(shas)),
+            "linked_prs": [], "linked_issues": closing_refs((it.get("title") or "") + "\n" + (it.get("body") or "")),
+            "merge_commit_sha": pr.get("merge_commit_sha"), "files": files,
+            "commit_messages": [], "commit_dates": [],
+        })
+        return rec
+
+    def mine_issue(self, it: dict[str, Any], labels: list[str], hits: list[str]) -> dict[str, Any]:
+        num = it["number"]
+        rec = self.base_record("issue", str(num), it["html_url"])
+        shas: list[str] = []
+        prs: list[int] = []
+        for ev in self.gh.paginate(f"repos/{self.name}/issues/{num}/timeline"):
+            e = ev.get("event")
+            if e in ("closed", "referenced") and ev.get("commit_id"):
+                shas.append(ev["commit_id"])
+            elif e == "cross-referenced":
+                src = (ev.get("source") or {}).get("issue") or {}
+                repo_full = ((src.get("repository") or {}).get("full_name") or "").lower()
+                if "pull_request" in src and repo_full == self.name.lower():
+                    p = self.pr(src["number"])
+                    if p and p.get("merged_at"):
+                        prs.append(src["number"])
+        files: list[dict[str, Any]] = []
+        for pn in sorted(set(prs)):
+            files += self.pr_files(pn)
+            p = self.pr(pn) or {}
+            if p.get("merge_commit_sha"):
+                shas.append(p["merge_commit_sha"])
+            shas += [c["sha"] for c in self.pr_commits(pn)]
+        if not files:
+            for sha in sorted(set(shas)):
+                files += self.commit_files(sha)
+        rec.update({
+            "number": num, "title": it.get("title"), "body": it.get("body") or "", "labels": labels,
+            "created_at": it.get("created_at"), "closed_at": it.get("closed_at"), "merged_at": None,
+            "matched_keywords": hits, "linked_shas": sorted(set(shas)), "linked_prs": sorted(set(prs)),
+            "linked_issues": [], "files": restrict_files(self.cfg, self.repo, files),
+            "commit_messages": [], "commit_dates": [],
+        })
+        return rec
+
+    # -- commits ---------------------------------------------------------------
+    def mine_commits(self, already_linked: set[str]) -> list[dict[str, Any]]:
+        s2 = self.cfg["stage2"]
+        out: list[dict[str, Any]] = []
+        params = {"sha": self.repo.get("default_branch")}
+        for c in self.gh.paginate(f"repos/{self.name}/commits", params, max_pages=s2.get("commit_scan_max_pages")):
+            sha = c["sha"]
+            if sha in already_linked or len(c.get("parents", [])) > 1:
+                continue
+            msg = (c.get("commit") or {}).get("message") or ""
+            hits = self.matcher.matches(msg)
+            if not hits:
+                continue
+            files = restrict_files(self.cfg, self.repo, self.commit_files(sha))
+            if not any(f["language"] == "rust" for f in files):
+                continue  # must touch PyO3 files
+            first = msg.split("\n", 1)
+            rec = self.base_record("commit", sha, c.get("html_url", ""))
+            rec.update({
+                "number": None, "title": first[0], "body": first[1].strip() if len(first) > 1 else "", "labels": [],
+                "created_at": ((c.get("commit") or {}).get("author") or {}).get("date"), "closed_at": None, "merged_at": None,
+                "matched_keywords": hits, "linked_shas": [sha], "linked_prs": [],
+                "linked_issues": closing_refs(msg), "files": files,
+                "commit_messages": [msg], "commit_dates": [((c.get("commit") or {}).get("author") or {}).get("date")],
+            })
+            out.append(rec)
+        return out
+
+    def run(self) -> list[dict[str, Any]]:
+        items = self.mine_items()
+        linked = {s for r in items for s in r["linked_shas"]}
+        commits = self.mine_commits(linked)
+        # attach commit messages/timestamps for linked SHAs (cached lookups)
+        for r in items:
+            for sha in r["linked_shas"][:20]:
+                c = self.commit(sha)
+                if c:
+                    r["commit_messages"].append(((c.get("commit") or {}).get("message")) or "")
+                    r["commit_dates"].append((((c.get("commit") or {}).get("author")) or {}).get("date"))
+        return items + commits
+
+
+def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None) -> dict[str, int]:
+    interim = dir_for(cfg, "interim")
+    gh = gh or GitHubClient(cfg, cache=DiskCache(dir_for(cfg, "raw") / "github"))
+    repos = read_jsonl(interim / "repos.jsonl")
+    out_path = interim / "candidates.jsonl"
+    ck = Checkpoint(interim / "stage2.checkpoint.json", resume=resume)
+    if not resume:
+        out_path.unlink(missing_ok=True)
+    for i, repo in enumerate(repos, 1):
+        key = repo["full_name"].lower()
+        if ck.is_done(key):
+            continue
+        try:
+            recs = RepoMiner(cfg, gh, repo).run()
+        except ApiError as exc:
+            log.error("stage2: %s failed (%s); will retry on resume", repo["full_name"], exc.status)
+            continue
+        append_jsonl(out_path, recs)
+        ck.mark_done(key)
+        log.info("stage2: [%d/%d] %s -> %d candidates", i, len(repos), repo["full_name"], len(recs))
+    seen, rows = set(), []
+    for r in read_jsonl(out_path):
+        if r["id"] not in seen:
+            seen.add(r["id"])
+            rows.append(r)
+    write_jsonl(out_path, rows)
+    return {"candidates": len(rows)}
+
+
+if __name__ == "__main__":
+    from .common.cli import stage_main
+
+    raise SystemExit(stage_main(run))

@@ -1,0 +1,19 @@
+# PLACEHOLDER category scheme. The real scheme is confidential: keep it in
+# categories.private.yaml (gitignored) and set paths.categories_file in config.yaml.
+# Format: top-level `categories`, each with a name, description and optional sub_categories.
+categories:
+  - name: category_a
+    description: "Placeholder description of category A."
+    sub_categories:
+      - name: sub_a1
+        description: "Placeholder sub-category A1."
+      - name: sub_a2
+        description: "Placeholder sub-category A2."
+  - name: category_b
+    description: "Placeholder description of category B."
+    sub_categories:
+      - name: sub_b1
+        description: "Placeholder sub-category B1."
+  - name: category_c
+    description: "Placeholder description of category C."
+    sub_categories: []

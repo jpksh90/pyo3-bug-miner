@@ -1,0 +1,150 @@
+researcher: jpksh90
+
+paths:
+  raw_dir: data/raw
+  interim_dir: data/interim
+  final_dir: data/final
+  categories_file: categories.yaml   # point to the confidential copy (e.g. categories.private.yaml) for real runs
+
+github:
+  token_env: GITHUB_TOKEN            # name of the env var holding the token; the value is never logged
+  api_url: https://api.github.com
+  graphql_url: https://api.github.com/graphql
+  user_agent: pyo3-bug-miner
+  max_retries: 6
+  backoff_base_seconds: 2
+  backoff_max_seconds: 900
+  min_remaining_before_sleep: 5
+  timeout_seconds: 60
+  per_page: 100
+  graphql_batch_size: 25
+
+crates_io:
+  api_url: https://crates.io/api/v1
+  crate: pyo3
+  min_interval_seconds: 1.0          # crates.io crawler policy: at most 1 request/second
+  per_page: 100
+
+stage1:
+  min_stars: 10
+  last_commit_after: "2024-01-01"
+  exclude_forks: true
+  exclude_archived: true
+  require_rust: true
+  require_python: true
+  dependency_crate: pyo3
+  # repository-search discovery (GitHub code search on Cargo.toml / pyproject.toml)
+  code_search_queries:
+    - "pyo3 filename:Cargo.toml"
+    - "pyo3 filename:Cargo.toml path:/"
+  max_search_pages: 10               # GitHub code search caps at 1000 results per query
+  max_repos: null                    # null = all qualifying repositories
+  python_extensions: [".py", ".pyi"]
+  rust_extensions: [".rs"]
+
+stage2:
+  keywords:
+    - PyRef
+    - PyRefMut
+    - borrow
+    - BorrowMutError
+    - GIL
+    - "Python<'py>"
+    - "Py<T>"
+    - Bound
+    - panic
+    - segfault
+    - use after free
+    - unsafe
+    - refcount
+    - ownership
+    - lifetime
+    - __del__
+    - pickle
+    - send
+    - sync
+    - threading
+  # keywords that are ordinary English words are matched with word boundaries, case-insensitively
+  match_fields: [title, body, labels]
+  max_items_per_repo: null
+  commit_scan_max_pages: null        # null = scan the whole default-branch history for keyword commits
+  skip_not_planned_issues: true
+  max_diff_chars_per_file: 20000
+  max_files_per_candidate: 40
+  pyo3_file_markers:                 # a Rust file "uses PyO3" if it contains any of these
+    - "pyo3"
+    - "#[pyclass"
+    - "#[pyfunction"
+    - "#[pymethods"
+    - "#[pymodule"
+    - "Python<"
+    - "Bound<"
+    - "PyResult"
+  commit_message_keywords_use_same_list: true
+
+stage3:
+  binding_rust_markers:              # patch content that indicates binding code was touched
+    - "#[pyclass"
+    - "#[pyfunction"
+    - "#[pymethods"
+    - "#[pymodule"
+    - "#[pyo3"
+    - "#[derive(FromPyObject"
+    - "#[derive(IntoPyObject"
+    - "PyRef"
+    - "PyRefMut"
+    - "Py<"
+    - "Bound<"
+    - "Python<"
+    - "PyResult"
+    - "PyErr"
+    - "allow_threads"
+    - "Python::with_gil"
+    - "extern \"C\""
+    - "ffi::"
+  min_binding_hits: 1
+  require_python_or_rust_pyo3_file: true
+  boundary_keywords_in_text_or_diff:
+    - PyRef
+    - PyRefMut
+    - BorrowMutError
+    - GIL
+    - "Python<"
+    - "Py<"
+    - Bound
+    - panic
+    - segfault
+    - use after free
+    - unsafe
+    - refcount
+    - ownership
+    - lifetime
+    - __del__
+    - pickle
+    - Send
+    - Sync
+    - thread
+    - threads
+    - threading
+    - allow_threads
+  min_boundary_hits: 1
+
+stage4:
+  backend: openai
+  model: gpt-4o
+  base_url: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY
+  temperature: 0
+  batch_size: 20
+  max_retries: 3
+  max_text_chars: 6000
+  max_diff_chars: 12000
+  model_version: null                # optional free-text version note recorded in provenance
+  confidence_levels: [low, medium, high]
+  other_label: unclassified/other
+
+stage5:
+  sample_fraction: 0.20
+  min_sample_size: 100
+  seed: 42
+  stratify_by: category

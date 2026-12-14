@@ -1,1 +1,78 @@
 # pyo3-bug-miner
+
+A reproducible pipeline for an empirical study of bugs at the Python–Rust boundary in projects that use [PyO3](https://pyo3.rs). It mines GitHub, filters and deduplicates boundary bugs, classifies them with an LLM against a (confidential) category scheme, and produces a stratified sample for human validation.
+
+Researcher: **jpksh90**. Every study parameter (thresholds, keywords, model, seed, …) lives in `config.yaml`; nothing is hard-coded in the code.
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `run.py` | Orchestrator (`--config`, `--stages`, `--resume`) |
+| `config.yaml` | All parameters |
+| `categories.yaml` | **Placeholder** category scheme. The real scheme is confidential: keep it in `categories.private.yaml` (gitignored) and set `paths.categories_file` |
+| `pipeline/stage1_repos.py` … `stage5_validate.py` | One script per stage, each reads the previous stage's output |
+| `pipeline/provenance.py` | Writes `data/final/provenance.json` |
+| `pipeline/common/` | Config loader, GitHub client (cache, rate-limit backoff), checkpoints, JSONL I/O, redacting logger |
+| `agreement.py` | Cohen's kappa and confusion matrices for the validation sample |
+| `data/raw`, `data/interim`, `data/final` | Raw API cache / stage hand-over files / deliverables (contents gitignored) |
+| `tests/` | Unit tests and an offline end-to-end run with mocked GitHub and LLM |
+
+## Setup
+
+```bash
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+export GITHUB_TOKEN=...        # read-only public access is sufficient; never logged or cached
+export OPENAI_API_KEY=...      # or the env var named in stage4.api_key_env
+```
+
+## Run, resume, reproduce
+
+```bash
+python run.py --config config.yaml                  # all stages from scratch
+python run.py --config config.yaml --stages 3,4,5   # re-run selected stages (also: 3-5)
+python run.py --config config.yaml --resume         # continue after an interruption
+python -m pipeline.stage4_classify --config config.yaml --resume   # a single stage on its own
+python -m pytest                                    # tests (offline)
+```
+
+* **Resumable.** Stage 1 and 2 checkpoint after every repository; stage 4 after every classification batch (`data/interim/stage*.checkpoint.json`). Re-run the same command with `--resume` (e.g. after a UCloud restart). Without `--resume`, a stage resets its own checkpoint and outputs.
+* **Cached.** Every raw GitHub / crates.io response is stored under `data/raw/` keyed by URL + parameters, so reruns and restarts do not spend API quota. Delete `data/raw/` to refetch. Rate limits are handled (primary: pause until reset; secondary/`Retry-After`/5xx: exponential backoff).
+* **Stages are independent.** Stage *n* reads only files written by stage *n−1* (`data/interim/…`), so any stage can be re-run alone, e.g. to change filter heuristics without refetching.
+* **Reproduce.** `data/final/provenance.json` records the pipeline's git commit (and whether the tree was dirty), the full config, every repo's commit SHA at mining time, the classifier model (requested and served), the exact prompt and its hash, the sampling seed, and counts at every stage. Re-running with the same config, the same pipeline commit and the raw cache reproduces the data; the live GitHub state and LLM outputs may drift, which is why SHAs, raw cache and model names are recorded.
+* **LLM backend.** Any OpenAI-compatible server: set `stage4.model`, `stage4.base_url` and `stage4.api_key_env` (defaults: `gpt-4o`, `https://api.openai.com/v1`, `OPENAI_API_KEY`). Temperature defaults to 0.
+
+## Outputs (`data/final/`)
+
+* `bugs.csv` – one row per bug: links (issue/PR/commits), mined repo SHA, timestamps, category, sub-category, confidence, justification, model, prompt hash.
+* `exclusions.csv` – every exclusion (repository, duplicate merge, filter) with its reason.
+* `validation_sample.csv` – sample for human labelling; agent label hidden; empty `labeller1_*` / `labeller2_*` columns. The agent labels are in `data/interim/validation_key.csv`.
+* `proposed_categories.csv` – categories suggested by the model, kept separate from the scheme.
+* `provenance.json`.
+
+After both humans have filled `validation_sample.csv`:
+
+```bash
+python agreement.py --sample data/final/validation_sample.csv --key data/interim/validation_key.csv [--level sub_category]
+```
+
+reports Cohen's κ for labeller 1 vs 2 and each labeller vs the agent, with a confusion matrix and one-vs-rest per-category counts for each pair (`data/final/agreement.json`).
+
+## Methodology (for the paper)
+
+**Repository selection (Stage 1).** Candidate repositories were collected from two sources: the crates.io reverse-dependency list of the `pyo3` crate (mapped to each dependent crate's GitHub repository) and GitHub code search for `Cargo.toml` files mentioning `pyo3`. We included a repository if (i) at least one `Cargo.toml` in its default-branch tree declares `pyo3` as a dependency (regular, dev, build, target-specific or workspace dependency), (ii) it has at least 10 stars, (iii) its latest default-branch commit is after 2024-01-01, (iv) it is not a fork, (v) it is not archived, and (vi) it contains both Rust (`.rs`) and Python (`.py`/`.pyi`) source files. For each included repository we recorded its URL, star count, the PyO3 version requirement(s) found in its manifests, the commit SHA of the default branch at mining time and the mining date. All thresholds are configuration values.
+
+**Candidate mining (Stage 2).** For each included repository we collected (a) closed issues, excluding those closed as "not planned", and merged pull requests whose title, body or labels match at least one of the boundary keywords (`PyRef`, `PyRefMut`, `borrow`, `BorrowMutError`, `GIL`, `Python<'py>`, `Py<T>`, `Bound`, `panic`, `segfault`, `use after free`, `unsafe`, `refcount`, `ownership`, `lifetime`, `__del__`, `pickle`, `send`, `sync`, `threading`; case-insensitive, whole-word); (b) the fix commits linked to them (commits of the pull request and its merge commit, closing commits and merged pull requests cross-referenced from the issue timeline); and (c) default-branch commits whose message matches a keyword and that modify Rust files using PyO3. For each candidate we stored the issue/PR text, linked SHAs, timestamps and the fix diff restricted to Rust files that use PyO3 (the diff contains PyO3 constructs, or the file lies in a crate that directly depends on `pyo3`) and the Python files changed alongside them.
+
+**Filtering and deduplication (Stage 3).** Candidates that reference each other (issue ↔ pull request through closing keywords or cross-references) or share a fix commit were merged into a single bug. A bug was kept only if (i) a fix diff exists, (ii) the fix changes Rust code that uses PyO3, (iii) the changed lines contain binding constructs (PyO3 macros and types such as `#[pyclass]`, `#[pymethods]`, `PyRef`, `Bound<`, `Python<`, `allow_threads`, or FFI-facing constructs), and (iv) the report text, commit messages or changed lines contain boundary-related terms (GIL, borrow checking of Python-owned objects, lifetimes, reference counting, `unsafe`, threading, serialisation, …). Every excluded repository, merged duplicate and rejected bug is logged in `exclusions.csv` with the reason.
+
+**Classification (Stage 4).** Each retained bug was classified by an LLM (model and endpoint configurable, temperature 0) into exactly one category and sub-category of the study's scheme, with a confidence (low/medium/high) and a 1–3 sentence justification quoting the report or code. Output is validated against the scheme; invalid output is retried and then labelled `unclassified/other` with a reason. The model can never add categories: suggested categories are written separately to `proposed_categories.csv`. The system prompt, its SHA-256, and the requested and served model names are recorded.
+
+**Validation (Stage 5).** A proportional stratified random sample (strata = agent category) of max(100, 20 %) of the classified bugs was drawn with seed 42 (logged). Two human labellers independently label the sample without seeing the agent's label; agreement is quantified with Cohen's κ (human–human and human–agent) and per-category confusion matrices.
+
+**Limitations.** Keyword search has limited recall; code search results are capped by GitHub (1,000 per query); "Python files they bind to" are approximated by Python files changed in the same fix; binding/boundary filtering is heuristic and its parameters are in `config.yaml`; PyO3 version is taken from the manifest requirement, not the resolved lockfile.
+
+## Security
+
+Tokens are read from environment variables only, are never logged (a redacting log filter masks token-like strings and secret env values) and are never written to the cache. The real category scheme must stay in a gitignored file.

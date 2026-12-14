@@ -1,0 +1,11 @@
+data/raw/*
+data/interim/*
+data/final/*
+!data/*/.gitkeep
+categories.private.yaml
+*.private.yaml
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+.env
