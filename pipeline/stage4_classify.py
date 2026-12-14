@@ -190,6 +190,7 @@ def export(cfg: dict[str, Any], bugs: list[dict[str, Any]], classified: list[dic
             **{k: b.get(k) for k in ("bug_id", "repo", "url", "repo_commit_sha_at_mining", "title", "created_at", "closed_at", "merged_at")},
             "issue_urls": " ".join(b["issue_urls"]), "pr_urls": " ".join(b["pr_urls"]),
             "linked_shas": " ".join(b["linked_shas"]), "matched_keywords": "; ".join(b["matched_keywords"]),
+            "matched_via_alias": json.dumps(b.get("matched_via_alias") or {}, sort_keys=True),
             **{k: c.get(k) for k in ("category", "sub_category", "confidence", "justification", "other_reason",
                                       "classifier_model", "classifier_model_served", "classified_at")},
             "prompt_sha256": prompt_sha,

@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import schema
+from .aliases import AliasIndex, merge_via
 from .common import dir_for, fmt, get_logger, reason
 from .common.jsonl import read_jsonl, write_jsonl
 from .common.text import KeywordMatcher, write_csv
@@ -92,6 +93,7 @@ def merge_group(cfg: dict[str, Any], group: list[dict[str, Any]]) -> dict[str, A
         "text": "\n\n".join(texts),
         "labels": sorted({l for c in group for l in c.get("labels", [])}),
         "matched_keywords": sorted({k for c in group for k in c.get("matched_keywords", [])}),
+        "matched_via_alias": merge_via(*[c.get("matched_via_alias") or {} for c in group]),
         "linked_shas": sorted({s for c in group for s in c.get("linked_shas", [])}),
         "commit_messages": [m for c in ordered for m in c.get("commit_messages", [])],
         "created_at": min(created) if created else None,
@@ -107,9 +109,10 @@ def changed_lines(cfg: dict[str, Any], patch: str) -> str:
     return "\n".join(l[1:] for l in patch.splitlines() if l.startswith(changed) and not l.startswith(headers))
 
 
-def evaluate_bug(cfg: dict[str, Any], bug: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
-    """Return (exclusion reason | None, evidence)."""
+def evaluate_bug(cfg: dict[str, Any], bug: dict[str, Any], aliases: AliasIndex | None = None) -> tuple[str | None, dict[str, Any]]:
+    """Return (exclusion reason | None, evidence). `aliases` expands marker/keyword matching to the repo's PyO3 aliases."""
     s3 = cfg["stage3"]
+    aliases = aliases or AliasIndex(cfg)
     rust = [f for f in bug["files"] if f["language"] == schema.LANG_RUST]
     py = [f for f in bug["files"] if f["language"] == schema.LANG_PYTHON]
     ev: dict[str, Any] = {"n_rust_pyo3_files": len(rust), "n_python_files": len(py)}
@@ -117,18 +120,25 @@ def evaluate_bug(cfg: dict[str, Any], bug: dict[str, Any]) -> tuple[str | None, 
         return reason(cfg, "stage3", "no_diff"), ev
     rust_changed = "\n".join(changed_lines(cfg, f.get("patch") or "") for f in rust)
     # markers contain punctuation, so use plain substring counting rather than word boundaries
-    bhits = sorted({m for m in s3["binding_rust_markers"] if m in rust_changed})
+    bhits = {m for m in s3["binding_rust_markers"] if m in rust_changed}
+    bvia = aliases.marker_hits(rust_changed, s3["binding_rust_markers"], "diff")
+    bhits |= set(bvia)
+    bhits = sorted(bhits)
     ev["binding_markers"] = bhits
+    ev["binding_markers_via_alias"] = bvia
     if not rust:
         return reason(cfg, "stage3", "no_rust"), ev
     if len(bhits) < s3["min_binding_hits"]:
         return reason(cfg, "stage3", "no_binding"), ev
     boundary = KeywordMatcher.from_cfg(cfg, s3["boundary_keywords_in_text_or_diff"])
-    haystack = bug["text"] + "\n" + "\n".join(bug["commit_messages"]) + "\n" + "\n".join(
-        changed_lines(cfg, f.get("patch") or "") for f in bug["files"]
-    )
-    kws = boundary.matches(haystack)
+    prose = bug["text"] + "\n" + "\n".join(bug["commit_messages"])
+    diff = "\n".join(changed_lines(cfg, f.get("patch") or "") for f in bug["files"])
+    kws = boundary.matches(prose + "\n" + diff)
+    wanted = set(boundary.keywords)
+    kvia = {k: v for k, v in merge_via(aliases.keyword_hits(prose, "text"), aliases.keyword_hits(diff, "diff")).items() if k in wanted}
+    kws = [k for k in boundary.keywords if k in kws or k in kvia]
     ev["boundary_keywords"] = kws
+    ev["boundary_keywords_via_alias"] = kvia
     if len(kws) < s3["min_boundary_hits"]:
         return reason(cfg, "stage3", "no_boundary"), ev
     return None, ev
@@ -142,6 +152,14 @@ def run(cfg: dict[str, Any], resume: bool = True) -> dict[str, int]:
         exclusions.append({"level": schema.LEVEL_REPO, "stage": schema.STAGE_REPOS, "repo": r["full_name"], "candidate_id": "",
                            "kind": "repo", "url": fmt(cfg["stage1"]["repo_url_template"], repo=r["full_name"]), "title": "", "reason": r["reason"]})
     groups = group_candidates(cands)
+    alias_maps = {r["repo"].lower(): r["aliases"] for r in read_jsonl(interim / "repo_aliases.jsonl")}
+    indexes: dict[str, AliasIndex] = {}
+
+    def index_for(repo: str) -> AliasIndex:
+        if repo.lower() not in indexes:
+            indexes[repo.lower()] = AliasIndex(cfg, alias_maps.get(repo.lower()))
+        return indexes[repo.lower()]
+
     kept: list[dict[str, Any]] = []
     for g in groups:
         bug = merge_group(cfg, g)
@@ -150,8 +168,9 @@ def run(cfg: dict[str, Any], resume: bool = True) -> dict[str, int]:
                 exclusions.append({"level": schema.LEVEL_CANDIDATE, "stage": schema.STAGE_DEDUPE, "repo": c["repo"], "candidate_id": c["id"],
                                    "kind": c["kind"], "url": c["url"], "title": c.get("title"),
                                    "reason": reason(cfg, "stage3", "duplicate", primary=bug["bug_id"])})
-        why, ev = evaluate_bug(cfg, bug)
+        why, ev = evaluate_bug(cfg, bug, index_for(bug["repo"]))
         bug["evidence"] = ev
+        bug["matched_via_alias"] = merge_via(bug["matched_via_alias"], ev.get("boundary_keywords_via_alias"))
         if why:
             exclusions.append({"level": schema.LEVEL_BUG, "stage": schema.STAGE_FILTER, "repo": bug["repo"], "candidate_id": bug["bug_id"],
                                "kind": schema.LEVEL_BUG, "url": bug["url"], "title": bug["title"], "reason": why})

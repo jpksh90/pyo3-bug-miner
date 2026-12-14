@@ -23,7 +23,7 @@ STAGE3_REASON_CODES = ["no_diff", "no_rust", "no_binding", "no_boundary", "dupli
 EXCLUSION_FIELDS = ["level", "stage", "repo", "candidate_id", "kind", "url", "title", "reason"]
 BUG_FIELDS = [
     "bug_id", "repo", "url", "issue_urls", "pr_urls", "linked_shas", "repo_commit_sha_at_mining", "title",
-    "created_at", "closed_at", "merged_at", "matched_keywords", "category", "sub_category", "confidence",
+    "created_at", "closed_at", "merged_at", "matched_keywords", "matched_via_alias", "category", "sub_category", "confidence",
     "justification", "other_reason", "classifier_model", "classifier_model_served", "prompt_sha256", "classified_at",
 ]
 PROPOSED_FIELDS = ["bug_id", "url", "proposed_category", "proposed_sub_category", "description", "source"]

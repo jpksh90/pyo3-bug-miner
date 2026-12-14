@@ -29,7 +29,7 @@ restart:
       interim: [repos_candidates.jsonl, repos.jsonl, repos_excluded.jsonl, stage1.checkpoint.json, cache_stats.json]
       final: []
     stage2:
-      interim: [candidates.jsonl, stage2.checkpoint.json]
+      interim: [candidates.jsonl, repo_aliases.jsonl, stage2.checkpoint.json]
       final: []
     stage3:
       interim: [bugs_filtered.jsonl, exclusions.jsonl]
@@ -89,6 +89,49 @@ crates_io:
   endpoints:
     reverse_dependencies: "crates/{crate}/reverse_dependencies"
     crate: "crates/{crate}"
+
+# Alias-aware matching (stages 2 and 3). PyO3 types can hide behind aliases (`type Handle = Py<PyDict>;`,
+# `use pyo3::Bound as B;`, `type Result<T> = PyResult<T>;`, `struct W(PyRef<'py, X>);`). Per repository the Rust sources at
+# `ref` are scanned for such definitions; an alias whose right-hand side mentions a canonical name (directly or through
+# other aliases, up to max_depth) then counts as that canonical name's keywords/markers. Set enabled: false to restore
+# literal-only matching (no extra API calls).
+aliases:
+  enabled: true
+  ref: commit_sha                    # commit_sha = commit recorded in stage 1; default_branch = branch head
+  max_depth: 3                       # alias chains followed (A -> B -> Py<..>); cycles never resolve
+  max_rust_files: 400                # Rust files scanned per repo (files under PyO3 crates first)
+  max_file_bytes: 200000             # larger files are skipped
+  case_sensitive: true               # Rust identifiers are case-sensitive
+  name_regex_template: "(?<![{word}])(?:{name})(?![{word}])"   # {word} = matching.word_char_class, {name} = alternation of names
+  apply_to: {text: true, diff: true} # match alias names in issue/PR/commit text and/or in diffs
+  min_alias_length: 3                # aliases shorter than this are ignored in free text (diffs are not affected)
+  text_ignore_names: [Result, Error, Output, Target, Item, Self, Type, Value]   # too generic to search in prose; still used in diffs
+  ignore_names: [Output, Target, Item, Self, Err]   # associated types etc.; never treated as aliases
+  exclude_path_regexes: ["(^|/)target/", "(^|/)vendor/"]   # Rust files skipped when scanning
+  comment_regexes: ["//[^\\n]*", "/\\*.*?\\*/"]               # stripped (DOTALL) before parsing definitions
+  # Definition patterns. Each regex needs named groups `alias` and `rhs`; `scope_regex` (optional) first selects the
+  # text the regex is searched in (e.g. whole `use ...;` statements).
+  definitions:
+    - name: type_alias               # type Handle<T> = Py<T>;
+      regex: "\\btype\\s+(?P<alias>\\w+)\\s*(?:<[^=;]*>)?\\s*=\\s*(?P<rhs>[^;]+);"
+    - name: use_as                   # use pyo3::{Py as P, Bound as B};
+      scope_regex: "\\buse\\b[^;]*;"
+      regex: "(?P<rhs>\\w+)\\s+as\\s+(?P<alias>\\w+)"
+    - name: newtype                  # struct Wrapper<'py>(Bound<'py, PyAny>);
+      regex: "\\bstruct\\s+(?P<alias>\\w+)\\s*(?:<[^>{]*>)?\\s*\\((?P<rhs>[^)]*)\\)\\s*;"
+  # Canonical PyO3 names and the stage-2/3 keywords and file markers they stand for. `builtin: true` also matches the
+  # names themselves in text/diffs (known equivalences such as PyObject = Py<PyAny>, legacy PyCell/GILPool/&'py PyAny).
+  canonical:
+    - {names: [Py], keywords: ["Py<T>"], markers: ["Py<"], builtin: false}
+    - {names: [PyObject], keywords: ["Py<T>"], markers: ["Py<"], builtin: true}
+    - {names: [PyAny], keywords: ["Py<T>"], markers: ["Py<"], builtin: true}
+    - {names: [Bound], keywords: [Bound], markers: ["Bound<"], builtin: false}
+    - {names: [PyCell], keywords: [Bound, borrow], markers: ["Bound<"], builtin: true}
+    - {names: [PyRef], keywords: [PyRef, borrow], markers: [PyRef], builtin: false}
+    - {names: [PyRefMut], keywords: [PyRefMut, borrow], markers: [PyRefMut], builtin: false}
+    - {names: [Python], keywords: ["Python<'py>"], markers: ["Python<"], builtin: false}
+    - {names: [GILPool, GILGuard], keywords: [GIL], markers: [], builtin: true}
+    - {names: [PyResult], keywords: [], markers: [PyResult], builtin: false}
 
 stage1:
   min_stars: 10

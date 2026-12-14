@@ -110,6 +110,24 @@ def check_patterns(cfg: dict[str, Any]) -> list[Result]:
     return out
 
 
+def check_aliases(cfg: dict[str, Any]) -> list[Result]:
+    a = cfg["aliases"]
+    if not a["enabled"]:
+        return [(WARN, "aliases", "alias-aware matching disabled (aliases.enabled: false); only literal keywords/markers match")]
+    kws = set(cfg["stage2"]["keywords"]) | set(cfg["stage3"]["boundary_keywords_in_text_or_diff"])
+    marks = set(cfg["stage2"]["pyo3_file_markers"]) | set(cfg["stage3"]["binding_rust_markers"])
+    out: list[Result] = [(PASS, "aliases", f"enabled: {len(a['canonical'])} canonical entries, {len(a['definitions'])} definition patterns, "
+                                           f"max_depth={a['max_depth']}, ref={a['ref']}")]
+    for e in a["canonical"]:
+        for k in e["keywords"]:
+            if k not in kws:
+                out.append((WARN, "aliases.canonical", f"keyword {k!r} (names {e['names']}) is in no stage2/stage3 keyword list, so it never matches"))
+        for m in e["markers"]:
+            if m not in marks:
+                out.append((WARN, "aliases.canonical", f"marker {m!r} (names {e['names']}) is in no stage2/stage3 marker list, so it never matches"))
+    return out
+
+
 def check_discovery(cfg: dict[str, Any]) -> list[Result]:
     from .discovery import enabled, read_extra_repos
 
@@ -273,7 +291,7 @@ def run_checks(cfg: dict[str, Any], offline: bool = False, env: dict[str, str] |
 
         session = requests.Session()
     root = root or Path(__file__).resolve().parent.parent
-    return (check_python() + check_dependencies() + check_config(cfg) + check_patterns(cfg) + check_cache(cfg) + check_discovery(cfg) + check_github(cfg, offline, env, session)
+    return (check_python() + check_dependencies() + check_config(cfg) + check_patterns(cfg) + check_aliases(cfg) + check_cache(cfg) + check_discovery(cfg) + check_github(cfg, offline, env, session)
             + check_llm(cfg, offline, env, session) + check_categories(cfg) + check_dirs(cfg)
             + check_git(root) + check_state(cfg))
 

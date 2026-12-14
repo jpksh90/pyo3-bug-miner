@@ -11,7 +11,7 @@ import yaml
 
 from .. import schema
 
-REQUIRED_SECTIONS = ["researcher", "paths", "restart", "cache", "matching", "github", "crates_io", "stage1", "stage2", "stage3", "stage4", "stage5"]
+REQUIRED_SECTIONS = ["researcher", "paths", "restart", "cache", "matching", "aliases", "github", "crates_io", "stage1", "stage2", "stage3", "stage4", "stage5"]
 
 
 class ConfigError(ValueError):
@@ -27,6 +27,11 @@ _SPEC: list[tuple[str, str]] = [
     ("restart.always_files", "dict"), ("restart.stage_files", "dict"),
     ("cache.enabled", "bool"), ("cache.path", "str"), ("cache.ttl_days", "nullnum"),
     ("matching.case_insensitive", "bool"), ("matching.word_char_class", "str"),
+    ("aliases.enabled", "bool"), ("aliases.ref", "str"), ("aliases.max_depth", "int"), ("aliases.max_rust_files", "int"),
+    ("aliases.max_file_bytes", "int"), ("aliases.case_sensitive", "bool"), ("aliases.name_regex_template", "str"),
+    ("aliases.apply_to", "dict"), ("aliases.min_alias_length", "int"), ("aliases.text_ignore_names", "strlist"),
+    ("aliases.ignore_names", "strlist"), ("aliases.exclude_path_regexes", "strlist"), ("aliases.comment_regexes", "strlist"),
+    ("aliases.definitions", "list"), ("aliases.canonical", "list"),
     ("github.token_env", "str"), ("github.api_url", "str"), ("github.graphql_url", "str"), ("github.user_agent", "str"),
     ("github.accept_header", "str"), ("github.raw_accept_header", "str"), ("github.api_version", "str"),
     ("github.max_retries", "int"), ("github.backoff_base_seconds", "num"), ("github.backoff_max_seconds", "num"),
@@ -142,6 +147,59 @@ def _restart_errors(cfg: dict[str, Any]) -> list[str]:
     return errs
 
 
+ALIAS_REFS = ("commit_sha", "default_branch")
+
+
+def _aliases_errors(cfg: dict[str, Any]) -> list[str]:
+    errs: list[str] = []
+    a = _get(cfg, "aliases")
+    if not isinstance(a, dict):
+        return errs
+    if a.get("ref") not in ALIAS_REFS:
+        errs.append(f"aliases.ref: must be one of {list(ALIAS_REFS)}")
+    for k in ("text", "diff"):
+        if not isinstance((a.get("apply_to") or {}).get(k), bool):
+            errs.append(f"aliases.apply_to.{k}: expected bool")
+    for key in ("exclude_path_regexes", "comment_regexes"):
+        for pat in a.get(key) or []:
+            try:
+                rx(pat)
+            except ConfigError as exc:
+                errs.append(f"aliases.{key}: {exc}")
+    tpl = a.get("name_regex_template")
+    if isinstance(tpl, str) and tpl:
+        try:
+            rx(fmt(tpl, word="A-Za-z", name="X"))
+        except ConfigError as exc:
+            errs.append(f"aliases.name_regex_template: {exc}")
+    defs = a.get("definitions")
+    if isinstance(defs, list):
+        for i, d in enumerate(defs):
+            if not isinstance(d, dict) or not isinstance(d.get("regex"), str):
+                errs.append(f"aliases.definitions[{i}]: expected a mapping with a `regex`")
+                continue
+            for key in ("scope_regex", "regex"):
+                if d.get(key) is None:
+                    continue
+                try:
+                    pat = rx(d[key])
+                except ConfigError as exc:
+                    errs.append(f"aliases.definitions[{i}].{key}: {exc}")
+                    continue
+                if key == "regex" and not {"alias", "rhs"} <= set(pat.groupindex):
+                    errs.append(f"aliases.definitions[{i}].regex: needs named groups `alias` and `rhs`")
+    canon = a.get("canonical")
+    if isinstance(canon, list):
+        for i, c in enumerate(canon):
+            ok = (isinstance(c, dict) and isinstance(c.get("names"), list) and c["names"]
+                  and all(isinstance(n, str) and n for n in c["names"])
+                  and all(isinstance(c.get(k), list) and all(isinstance(x, str) for x in c[k]) for k in ("keywords", "markers"))
+                  and isinstance(c.get("builtin"), bool))
+            if not ok:
+                errs.append(f"aliases.canonical[{i}]: needs non-empty `names`, list `keywords`, list `markers` and bool `builtin`")
+    return errs
+
+
 def validate_config(cfg: dict[str, Any]) -> list[str]:
     """Return human-readable problems (empty when the config is complete and well-formed)."""
     errors: list[str] = []
@@ -161,6 +219,7 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
             if pat.groups < need:
                 errors.append(f"{path}: regex must define at least {need} capture group(s)")
     errors += _restart_errors(cfg)
+    errors += _aliases_errors(cfg)
     for section, names in _REQUIRED_ENDPOINTS.items():
         eps = _get(cfg, f"{section}.endpoints")
         if isinstance(eps, dict):

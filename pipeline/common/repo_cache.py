@@ -17,7 +17,8 @@ from .text import utcnow_iso
 
 STAGE_CONFIG_KEYS: dict[str, list[str]] = {  # config paths whose values influence each stage's per-repo result
     "stage1": ["stage1", "matching", "github.endpoints", "github.raw_accept_header"],
-    "stage2": ["stage2", "matching", "github.endpoints", "stage1.python_extensions", "stage1.rust_extensions"],
+    "aliases": ["aliases", "matching", "github.endpoints", "github.raw_accept_header", "stage1.rust_extensions"],
+    "stage2": ["stage2", "aliases", "matching", "github.endpoints", "stage1.python_extensions", "stage1.rust_extensions"],
 }
 STAGE_CONFIG_EXCLUDE: dict[str, list[str]] = {"stage1": ["stage1.discovery.code_search", "stage1.discovery.repo_search",
                                                          "stage1.discovery.crates_io", "stage1.discovery.extra_repos",

@@ -29,6 +29,7 @@ All settings live in `config.yaml` (every key is validated on load; errors list 
 | `restart` | `stage_files` (outputs cleared per stage), `always_files`, `archive_dir`, `timestamp_format`, `archive_by_default` |
 | `cache` | `enabled`, `path`, `ttl_days` (`null` = never expire): persistent repository cache |
 | `github` | `token_env`, endpoints, timeouts/retries, rate-limit handling |
+| `aliases` | alias-aware matching: `enabled`, `ref`, `max_depth`, `definitions` (regexes for `type X = ..;`, `use .. as X;`, newtypes), `canonical` (PyO3 names → keywords/markers, `builtin` equivalences such as `PyObject`), `text_ignore_names`, `ignore_names`, `apply_to` |
 | `stage1` | `min_stars`, `last_commit_after`, `discovery.*` (crates.io, code search, repo search, `extra_repos` file with one `owner/name` per line; each source has `enabled`) |
 | `stage2` | `keywords` for issues/PRs/commits, closing-keyword regex, PyO3 file markers |
 | `stage3` | binding markers, boundary keywords, dedupe priority, exclusion reason texts |
@@ -40,6 +41,8 @@ All settings live in `config.yaml` (every key is validated on load; errors list 
 **Prompts.** The classifier prompts are templates in `prompts/classify_system.md` and `prompts/classify_user.md`, referenced by `stage4.system_prompt_file` / `stage4.user_prompt_file`.
 
 **LLM backend.** Set `stage4.model`, `stage4.base_url` and `stage4.api_key_env` (defaults: `gpt-4o`, `https://api.openai.com/v1`, `OPENAI_API_KEY`).
+
+Alias-aware matching: stage 2 scans each repo's Rust sources (at `aliases.ref`) for definitions such as `type Handle = Py<PyDict>;`, resolves them to the configured canonical names (chains up to `max_depth`, cycles ignored), caches the map per commit SHA in the repo cache, and then also matches alias names in text/diffs. Candidates record `matched_keywords_direct` and `matched_via_alias` (`{keyword: [aliases]}`). Set `aliases.enabled: false` for literal-only matching.
 
 ## Run
 
@@ -93,6 +96,7 @@ Progress is checkpointed (per repository in stages 1–2, per batch in stage 4) 
 
 | Location | Contents |
 |---|---|
+| `data/interim/repo_aliases.jsonl` | per-repo alias map (alias → PyO3 keywords/markers, depth, defining file); `bugs.csv` has `matched_via_alias` |
 | `data/raw/` | cached API responses |
 | `data/interim/` | stage hand-over files and checkpoints |
 | `data/final/bugs.csv` | classified bugs |
