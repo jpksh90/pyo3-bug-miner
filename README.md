@@ -20,9 +20,10 @@ Researcher: **jpksh90**. Every study parameter (thresholds, keywords, model, see
 
 ## Setup
 
+The project uses [uv](https://docs.astral.sh/uv/) with Python 3.11; dependencies are pinned in `pyproject.toml` and locked in `uv.lock`.
+
 ```bash
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+uv sync                        # creates .venv with Python 3.11 and the locked dependencies
 export GITHUB_TOKEN=...        # read-only public access is sufficient; never logged or cached
 export OPENAI_API_KEY=...      # or the env var named in stage4.api_key_env
 ```
@@ -30,11 +31,11 @@ export OPENAI_API_KEY=...      # or the env var named in stage4.api_key_env
 ## Run, resume, reproduce
 
 ```bash
-python run.py --config config.yaml                  # all stages from scratch
-python run.py --config config.yaml --stages 3,4,5   # re-run selected stages (also: 3-5)
-python run.py --config config.yaml --resume         # continue after an interruption
-python -m pipeline.stage4_classify --config config.yaml --resume   # a single stage on its own
-python -m pytest                                    # tests (offline)
+uv run python run.py --config config.yaml                  # all stages from scratch
+uv run python run.py --config config.yaml --stages 3,4,5   # re-run selected stages (also: 3-5)
+uv run python run.py --config config.yaml --resume         # continue after an interruption
+uv run python -m pipeline.stage4_classify --config config.yaml --resume   # a single stage on its own
+uv run pytest                                              # tests (offline)
 ```
 
 * **Resumable.** Stage 1 and 2 checkpoint after every repository; stage 4 after every classification batch (`data/interim/stage*.checkpoint.json`). Re-run the same command with `--resume` (e.g. after a UCloud restart). Without `--resume`, a stage resets its own checkpoint and outputs.
@@ -54,7 +55,7 @@ python -m pytest                                    # tests (offline)
 After both humans have filled `validation_sample.csv`:
 
 ```bash
-python agreement.py --sample data/final/validation_sample.csv --key data/interim/validation_key.csv [--level sub_category]
+uv run python agreement.py --sample data/final/validation_sample.csv --key data/interim/validation_key.csv [--level sub_category]
 ```
 
 reports Cohen's κ for labeller 1 vs 2 and each labeller vs the agent, with a confusion matrix and one-vs-rest per-category counts for each pair (`data/final/agreement.json`).
