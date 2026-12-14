@@ -14,7 +14,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from .common import Checkpoint, DiskCache, GitHubClient, HttpClient, ApiError, dir_for, endpoint, get_logger, reason
+from .common import Checkpoint, DiskCache, RepoCache, GitHubClient, HttpClient, ApiError, dir_for, endpoint, get_logger, reason
 from .common.jsonl import append_jsonl, read_jsonl, write_jsonl
 from .common.text import utcnow_iso
 from . import schema
@@ -181,7 +181,8 @@ def check_published(cfg: dict[str, Any], crates: HttpClient, rec: dict[str, Any]
 
 
 # ---------------------------------------------------------------------------- stage entry
-def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None, crates: HttpClient | None = None) -> dict[str, int]:
+def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None, crates: HttpClient | None = None,
+        refresh: bool = False, refresh_repos: tuple[str, ...] = ()) -> dict[str, int]:
     interim = dir_for(cfg, "interim")
     raw = dir_for(cfg, "raw")
     cache = DiskCache(raw / "github")
@@ -196,6 +197,7 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
         )
     cand_path, inc_path, exc_path = interim / "repos_candidates.jsonl", interim / "repos.jsonl", interim / "repos_excluded.jsonl"
     ck = Checkpoint(interim / "stage1.checkpoint.json", resume=resume)
+    rcache = RepoCache(cfg, refresh=refresh, refresh_repos=refresh_repos)
     if not resume:
         for p in (cand_path, inc_path, exc_path):
             p.unlink(missing_ok=True)
@@ -209,9 +211,28 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
     log.info("stage1: %d candidate repositories", len(candidates))
 
     mined = utcnow_iso()
-    todo = [c for c in candidates if not ck.is_done(c["full_name"].lower())]
-    bs = cfg["github"]["graphql_batch_size"]
     by_name = {c["full_name"].lower(): c for c in candidates}
+    todo = []
+    for c in candidates:
+        if ck.is_done(c["full_name"].lower()):
+            continue
+        hit = rcache.get("stage1", c["full_name"])
+        if hit is None:
+            todo.append(c)
+            continue
+        key = c["full_name"].lower()
+        if hit.get("record"):  # reuse the cached evaluation; only the discovery provenance is refreshed
+            rec = dict(hit["record"])
+            srcs = by_name[key]["sources"]
+            rec["discovery_sources"] = sorted({x["source"] for x in srcs})
+            rec["discovery_details"] = srcs
+            append_jsonl(inc_path, [rec])
+        else:
+            append_jsonl(exc_path, [{"full_name": c["full_name"], "reason": hit["reason"]}])
+        ck.mark_done(key)
+    if len(todo) < len(candidates):
+        log.info("stage1: %d repositories reused from cache, %d to fetch", rcache.hits.get("stage1", 0), len(todo))
+    bs = cfg["github"]["graphql_batch_size"]
     known_crates = {s["crate"] for c in candidates for s in c["sources"] if s["source"] == schema.SRC_CRATES_IO}
     do_published = cfg["stage1"]["discovery"]["check_published"]
     for i in range(0, len(todo), bs):
@@ -221,11 +242,13 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
             node = meta.get(c["full_name"].lower())
             why = evaluate_metadata(cfg, node)
             rec = None
+            transient = False
             if why is None:
                 try:
                     rec, why = inspect_repo(cfg, gh, node)  # type: ignore[arg-type]
                 except ApiError as exc:
                     why = reason(cfg, "stage1", "api_error", status=exc.status)
+                    transient = True  # never cached: retried next run
             if rec:
                 rec["date_mined"] = mined
                 srcs = by_name[c["full_name"].lower()]["sources"]
@@ -236,8 +259,11 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
                 else:
                     rec["crates_io_crates"], rec["published_on_crates_io"] = [], None
                 append_jsonl(inc_path, [rec])
+                rcache.put("stage1", c["full_name"], {"record": rec, "reason": None})
             else:
                 append_jsonl(exc_path, [{"full_name": c["full_name"], "reason": why}])
+                if not transient:
+                    rcache.put("stage1", c["full_name"], {"record": None, "reason": why})
             ck.mark_done(c["full_name"].lower())
         log.info("stage1: %d/%d repositories evaluated", min(i + bs, len(todo)), len(todo))
 
@@ -255,7 +281,9 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
         "repos_included": len(included),
         "repos_included_unpublished": sum(1 for r in included if r.get("published_on_crates_io") is False),
         "repos_excluded": len(read_jsonl(exc_path)),
+        **rcache.stats("stage1"),
     }
+    rcache.write_stats("stage1", interim)
     log.info("stage1 done: %s", counts)
     return counts
 
@@ -263,4 +291,4 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
 if __name__ == "__main__":
     from .common.cli import stage_main
 
-    raise SystemExit(stage_main(run))
+    raise SystemExit(stage_main(run, cached=True))

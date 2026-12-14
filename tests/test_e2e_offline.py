@@ -139,7 +139,7 @@ def read(p):
 def test_offline_pipeline_end_to_end(cfg):
     counts, world = run_all(cfg)
     assert counts["s1"] == {"repos_found": 3, "repos_included": 1, "repos_included_unpublished": 0,
-                                "repos_excluded": 2}
+                                "repos_excluded": 2, "cache_hits": 0, "fresh_fetches": 3}
     repo = read_jsonl(Path(cfg["paths"]["interim_dir"]) / "repos.jsonl")[0]
     assert repo["discovery_sources"] == ["code_search", "crates.io"]
     assert repo["published_on_crates_io"] is True and repo["crate_names"] == ["fastlib"]

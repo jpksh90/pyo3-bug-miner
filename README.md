@@ -26,6 +26,7 @@ All settings live in `config.yaml` (every key is validated on load; errors list 
 | Section | Main settings |
 |---|---|
 | `researcher`, `paths` | name; `raw_dir`, `interim_dir`, `final_dir`, `categories_file` |
+| `cache` | `enabled`, `path`, `ttl_days` (`null` = never expire): persistent repository cache |
 | `github` | `token_env`, endpoints, timeouts/retries, rate-limit handling |
 | `stage1` | `min_stars`, `last_commit_after`, `discovery.*` (crates.io, code search, repo search, `extra_repos` file with one `owner/name` per line; each source has `enabled`) |
 | `stage2` | `keywords` for issues/PRs/commits, closing-keyword regex, PyO3 file markers |
@@ -49,6 +50,15 @@ uv run pyo3-bug-miner run                     # all stages
 uv run pyo3-bug-miner run --stages 3-5        # selected stages (e.g. 1,2 or 3-5)
 uv run pyo3-bug-miner run --resume            # continue after an interruption
 ```
+
+Repository cache: repositories already evaluated (stage 1, included or excluded) or mined (stage 2) are stored in `cache.path` and reused on later runs, across discovery sources and queries, without any API calls. Entries are invalidated when the config that affects them changes (hash stored per entry) or after `cache.ttl_days`. Stages 1/2 and `run` accept:
+
+```bash
+uv run pyo3-bug-miner run --refresh                       # ignore the cache for all repositories
+uv run pyo3-bug-miner repos --refresh-repo owner/name     # ignore it for one repository (repeatable)
+```
+
+`provenance.json` records cache hits vs fresh fetches per stage.
 
 Individual stages (each reads the previous stage's output and accepts `--resume`):
 

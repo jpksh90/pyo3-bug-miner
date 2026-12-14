@@ -11,7 +11,7 @@ import yaml
 
 from .. import schema
 
-REQUIRED_SECTIONS = ["researcher", "paths", "matching", "github", "crates_io", "stage1", "stage2", "stage3", "stage4", "stage5"]
+REQUIRED_SECTIONS = ["researcher", "paths", "cache", "matching", "github", "crates_io", "stage1", "stage2", "stage3", "stage4", "stage5"]
 
 
 class ConfigError(ValueError):
@@ -23,6 +23,7 @@ class ConfigError(ValueError):
 _SPEC: list[tuple[str, str]] = [
     ("researcher", "str"),
     ("paths.raw_dir", "str"), ("paths.interim_dir", "str"), ("paths.final_dir", "str"), ("paths.categories_file", "str"),
+    ("cache.enabled", "bool"), ("cache.path", "str"), ("cache.ttl_days", "nullnum"),
     ("matching.case_insensitive", "bool"), ("matching.word_char_class", "str"),
     ("github.token_env", "str"), ("github.api_url", "str"), ("github.graphql_url", "str"), ("github.user_agent", "str"),
     ("github.accept_header", "str"), ("github.raw_accept_header", "str"), ("github.api_version", "str"),
@@ -108,6 +109,7 @@ def _kind_ok(v: Any, kind: str) -> bool:
         "str": isinstance(v, str) and v != "", "int": isinstance(v, int) and not isinstance(v, bool), "num": num,
         "bool": isinstance(v, bool), "list": isinstance(v, list), "dict": isinstance(v, dict),
         "strlist": isinstance(v, list) and all(isinstance(x, str) for x in v),
+        "nullnum": v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0),
         "nullint": v is None or (isinstance(v, int) and not isinstance(v, bool)),
         "regex": isinstance(v, str) and v != "",
     }[kind]

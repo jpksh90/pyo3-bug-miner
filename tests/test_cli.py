@@ -34,10 +34,13 @@ def test_agreement_passthrough():
 
 def test_dispatch_calls_stage(monkeypatch, cfg, tmp_path):
     called = {}
-    monkeypatch.setattr(cli, "_stage_fn", lambda sid: ("m", lambda c, resume: called.update(sid=sid, resume=resume)))
+    monkeypatch.setattr(cli, "_stage_fn", lambda sid: ("m", lambda c, resume, **kw: called.update(sid=sid, resume=resume, **kw)))
     monkeypatch.setattr("pipeline.common.load_config", lambda p: cfg)
     assert cli.main(["mine", "--resume"]) == 0
-    assert called == {"sid": "2", "resume": True}
+    assert called == {"sid": "2", "resume": True, "refresh": False, "refresh_repos": ()}
+    called.clear()
+    cli.main(["repos", "--refresh", "--refresh-repo", "a/b"])
+    assert called["refresh"] is True and called["refresh_repos"] == ("a/b",)
 
 
 def test_legacy_run_py_alias_and_installed_script():

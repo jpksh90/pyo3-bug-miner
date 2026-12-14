@@ -77,6 +77,8 @@ def write(cfg: dict[str, Any], run_info: dict[str, Any] | None = None) -> Path:
             "prompt_sha256": next((r["prompt_sha256"] for r in classified if r.get("prompt_sha256")), None),
             "prompt": prompt_file.read_text(encoding="utf-8") if prompt_file.exists() else None,
         },
+        "repo_cache": {"enabled": cfg["cache"]["enabled"], "path": cfg["cache"]["path"], "ttl_days": cfg["cache"]["ttl_days"],
+                       "per_stage": json.loads((interim / "cache_stats.json").read_text()) if (interim / "cache_stats.json").exists() else {}},
         "sampling": json.loads(s5.read_text()) if s5.exists() else None,
         "seed": cfg["stage5"]["seed"],
         "counts": compute_counts(cfg),

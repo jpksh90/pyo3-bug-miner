@@ -6,6 +6,8 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
+from .common.cli import add_refresh_args
+
 STAGE_COMMANDS = {  # subcommand -> (stage id, module, help)
     "repos": ("1", "stage1_repos", "stage 1: find qualifying PyO3 repositories"),
     "mine": ("2", "stage2_mine", "stage 2: mine candidate issues/PRs/commits"),
@@ -43,7 +45,11 @@ def _stage_fn(stage_id: str):
     raise KeyError(stage_id)
 
 
-def run_all(cfg: dict[str, Any], stages: list[str], resume: bool) -> int:
+CACHED_STAGES = {"1", "2"}
+
+
+def run_all(cfg: dict[str, Any], stages: list[str], resume: bool, refresh: bool = False,
+            refresh_repos: tuple[str, ...] = ()) -> int:
     from . import provenance
     from .common import get_logger
 
@@ -54,7 +60,8 @@ def run_all(cfg: dict[str, Any], stages: list[str], resume: bool) -> int:
     for s in stages:
         name, fn = _stage_fn(s)
         log.info("=== %s ===", name)
-        log.info("%s counts: %s", name, fn(cfg, resume=resume))
+        extra = {"refresh": refresh, "refresh_repos": refresh_repos} if s in CACHED_STAGES else {}
+        log.info("%s counts: %s", name, fn(cfg, resume=resume, **extra))
     path = provenance.write(cfg, {"started_at": started, "stages_run": stages, "resumed": resume})
     log.info("provenance written to %s", path)
     return 0
@@ -64,19 +71,21 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="pyo3-bug-miner", description="PyO3 Python-Rust boundary bug mining pipeline")
     sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    def add(name: str, help_: str, resume: bool = True) -> argparse.ArgumentParser:
+    def add(name: str, help_: str, resume: bool = True, cached: bool = False) -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_, description=help_)
         p.add_argument("--config", default="config.yaml")
         if resume:
             p.add_argument("--resume", action="store_true", help="continue from checkpoints instead of starting over")
+        if cached:
+            add_refresh_args(p)
         return p
 
     d = add("doctor", "check environment and configuration (no expensive calls)", resume=False)
     d.add_argument("--offline", action="store_true", help="skip network checks")
     for name, (_, _, h) in STAGE_COMMANDS.items():
-        add(name, h)
+        add(name, h, cached=STAGE_COMMANDS[name][0] in CACHED_STAGES)
     add("provenance", "write data/final/provenance.json")
-    r = add("run", "run stages in order (default: all) and write provenance")
+    r = add("run", "run stages in order (default: all) and write provenance", cached=True)
     r.add_argument("--stages", default="all", help="e.g. all | 1,2 | 3-5")
     sub.add_parser("agreement", help="Cohen's kappa and confusion matrices for validation labels "
                    "(options as in agreement.py --help)")
@@ -99,14 +108,15 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_config(args.config)
     if cmd == "run":
-        return run_all(cfg, parse_stages(args.stages), args.resume)
+        return run_all(cfg, parse_stages(args.stages), args.resume, args.refresh, tuple(args.refresh_repo))
     if cmd == "provenance":
         from . import provenance
 
         provenance.run(cfg, resume=args.resume)
         return 0
     _, fn = _stage_fn(STAGE_COMMANDS[cmd][0])
-    fn(cfg, resume=args.resume)
+    extra = {"refresh": args.refresh, "refresh_repos": tuple(args.refresh_repo)} if STAGE_COMMANDS[cmd][0] in CACHED_STAGES else {}
+    fn(cfg, resume=args.resume, **extra)
     return 0
 
 

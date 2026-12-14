@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import schema
-from .common import Checkpoint, DiskCache, GitHubClient, ApiError, dir_for, endpoint, get_logger, rx
+from .common import Checkpoint, DiskCache, RepoCache, GitHubClient, ApiError, dir_for, endpoint, get_logger, rx
 from .common.jsonl import append_jsonl, read_jsonl, write_jsonl
 from .common.text import KeywordMatcher
 
@@ -241,23 +241,30 @@ class RepoMiner:
         return items + commits
 
 
-def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None) -> dict[str, int]:
+def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None,
+        refresh: bool = False, refresh_repos: tuple[str, ...] = ()) -> dict[str, int]:
     interim = dir_for(cfg, "interim")
     gh = gh or GitHubClient(cfg, cache=DiskCache(dir_for(cfg, "raw") / "github"))
     repos = read_jsonl(interim / "repos.jsonl")
     out_path = interim / "candidates.jsonl"
     ck = Checkpoint(interim / "stage2.checkpoint.json", resume=resume)
+    rcache = RepoCache(cfg, refresh=refresh, refresh_repos=refresh_repos)
     if not resume:
         out_path.unlink(missing_ok=True)
     for i, repo in enumerate(repos, 1):
         key = repo["full_name"].lower()
         if ck.is_done(key):
             continue
-        try:
-            recs = RepoMiner(cfg, gh, repo).run()
-        except ApiError as exc:
-            log.error("stage2: %s failed (%s); will retry on resume", repo["full_name"], exc.status)
-            continue
+        hit = rcache.get("stage2", repo["full_name"])
+        if hit is not None:
+            recs = hit["candidates"]
+        else:
+            try:
+                recs = RepoMiner(cfg, gh, repo).run()
+            except ApiError as exc:
+                log.error("stage2: %s failed (%s); will retry on resume", repo["full_name"], exc.status)
+                continue
+            rcache.put("stage2", repo["full_name"], {"candidates": recs, "repo_commit_sha": repo.get("commit_sha")})
         append_jsonl(out_path, recs)
         ck.mark_done(key)
         log.info("stage2: [%d/%d] %s -> %d candidates", i, len(repos), repo["full_name"], len(recs))
@@ -267,10 +274,11 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
             seen.add(r["id"])
             rows.append(r)
     write_jsonl(out_path, rows)
-    return {"candidates": len(rows)}
+    rcache.write_stats("stage2", interim)
+    return {"candidates": len(rows), **rcache.stats("stage2")}
 
 
 if __name__ == "__main__":
     from .common.cli import stage_main
 
-    raise SystemExit(stage_main(run))
+    raise SystemExit(stage_main(run, cached=True))

@@ -8,6 +8,13 @@ paths:
   final_dir: data/final
   categories_file: categories.yaml   # point to the confidential copy (e.g. categories.private.yaml) for real runs
 
+# Persistent per-repository cache: repos already evaluated in stage 1 (included or excluded) or mined in stage 2 are
+# reused instead of re-fetched. Entries are invalidated when relevant stage config changes or after ttl_days.
+cache:
+  enabled: true
+  path: data/interim/repo_cache.jsonl
+  ttl_days: null                     # null = never expire
+
 # Keyword matching used by stages 2 and 3. Keywords are matched case-insensitively (when case_insensitive is true);
 # a word-boundary guard is applied only on keyword edges that are word characters (see word_char_class).
 matching:

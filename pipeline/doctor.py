@@ -233,6 +233,20 @@ def check_git(root: Path) -> list[Result]:
     return [(PASS if not dirty else WARN, "git commit", sha[:12] + (" (working tree dirty; recorded in provenance)" if dirty else ""))]
 
 
+def check_cache(cfg: dict[str, Any]) -> list[Result]:
+    c = cfg["cache"]
+    if not c["enabled"]:
+        return [(WARN, "repo cache", "disabled (cache.enabled=false): every run re-fetches all repositories")]
+    path = Path(c["path"])
+    if not _writable(path.parent):
+        return [(FAIL, "repo cache", f"{path.parent} not writable")]
+    from .common.jsonl import read_jsonl
+
+    n = len(read_jsonl(path)) if path.exists() else 0
+    ttl = "never expires" if c["ttl_days"] is None else f"ttl {c['ttl_days']} days"
+    return [(PASS, "repo cache", f"{path}: {n} entries, {ttl}")]
+
+
 def check_state(cfg: dict[str, Any]) -> list[Result]:
     import json
 
@@ -259,7 +273,7 @@ def run_checks(cfg: dict[str, Any], offline: bool = False, env: dict[str, str] |
 
         session = requests.Session()
     root = root or Path(__file__).resolve().parent.parent
-    return (check_python() + check_dependencies() + check_config(cfg) + check_patterns(cfg) + check_discovery(cfg) + check_github(cfg, offline, env, session)
+    return (check_python() + check_dependencies() + check_config(cfg) + check_patterns(cfg) + check_cache(cfg) + check_discovery(cfg) + check_github(cfg, offline, env, session)
             + check_llm(cfg, offline, env, session) + check_categories(cfg) + check_dirs(cfg)
             + check_git(root) + check_state(cfg))
 
