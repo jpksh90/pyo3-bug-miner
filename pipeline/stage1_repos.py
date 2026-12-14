@@ -1,8 +1,8 @@
 """Stage 1: discover GitHub repositories that depend on the `pyo3` crate and apply inclusion criteria.
 
-Discovery sources (union):
-  * crates.io reverse-dependencies API for the crate (-> repository URL of each dependent crate)
-  * GitHub code search for Cargo.toml files mentioning the crate
+Discovery sources (union, each toggled in config.yaml; see pipeline/discovery.py): crates.io reverse
+dependencies, GitHub code search (Cargo.toml / pyproject.toml), sharded GitHub repository search by
+topic/language, and a user-supplied list. Sources other than crates.io also find unpublished repositories.
 Every candidate is then verified from the repository itself (Cargo.toml dependency declaration,
 Rust + Python files present) and checked against the criteria in config.yaml.
 
@@ -10,7 +10,6 @@ Outputs (data/interim): repos_candidates.jsonl, repos.jsonl (included), repos_ex
 """
 from __future__ import annotations
 
-import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -18,89 +17,15 @@ from typing import Any
 from .common import Checkpoint, DiskCache, GitHubClient, HttpClient, ApiError, dir_for, get_logger
 from .common.jsonl import append_jsonl, read_jsonl, write_jsonl
 from .common.text import utcnow_iso
+from .discovery import discover_all, merge_candidates, repo_from_url  # noqa: F401  (re-exported)
 
 log = get_logger()
-
-GH_URL_RE = re.compile(r"github\.com[/:]([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)(?:\.git)?(?:[/#?].*)?$")
 
 META_FIELDS = """
   nameWithOwner url stargazerCount isFork isArchived isPrivate
   defaultBranchRef { name target { ... on Commit { oid committedDate } } }
   languages(first: 30) { edges { size node { name } } }
 """
-
-
-def repo_from_url(url: str | None) -> str | None:
-    if not url:
-        return None
-    m = GH_URL_RE.search(url.strip())
-    if not m:
-        return None
-    return f"{m.group(1)}/{m.group(2)}"
-
-
-# ---------------------------------------------------------------------------- discovery
-def discover_crates_io(cfg: dict[str, Any], crates: HttpClient) -> dict[str, dict[str, Any]]:
-    c = cfg["crates_io"]
-    found: dict[str, dict[str, Any]] = {}
-    page = 1
-    while True:
-        res = crates.get(
-            f"crates/{c['crate']}/reverse_dependencies", {"page": page, "per_page": c["per_page"]}
-        )
-        data = res["data"] or {}
-        deps = data.get("dependencies", [])
-        versions = {v["id"]: v for v in data.get("versions", [])}
-        if not deps:
-            break
-        for d in deps:
-            v = versions.get(d.get("version_id"), {})
-            name = v.get("crate")
-            if not name or name in found:
-                continue
-            found[name] = {"crate": name, "pyo3_req": d.get("req")}
-        total = (data.get("meta") or {}).get("total", 0)
-        if page * c["per_page"] >= total:
-            break
-        page += 1
-    out: dict[str, dict[str, Any]] = {}
-    for name, info in found.items():
-        res = crates.get(f"crates/{name}")
-        repo_url = ((res["data"] or {}).get("crate") or {}).get("repository")
-        full = repo_from_url(repo_url)
-        if not full:
-            continue
-        ent = out.setdefault(full, {"full_name": full, "sources": []})
-        ent["sources"].append({"source": "crates.io", "crate": name, "pyo3_req": info["pyo3_req"]})
-    return out
-
-
-def discover_code_search(cfg: dict[str, Any], gh: GitHubClient) -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    s1 = cfg["stage1"]
-    for q in s1["code_search_queries"]:
-        try:
-            for item in gh.paginate("search/code", {"q": q}, max_pages=s1["max_search_pages"], list_key="items"):
-                full = (item.get("repository") or {}).get("full_name")
-                if full:
-                    ent = out.setdefault(full, {"full_name": full, "sources": []})
-                    src = {"source": "code_search", "query": q}
-                    if src not in ent["sources"]:
-                        ent["sources"].append(src)
-        except ApiError as exc:
-            log.warning("code search failed for %r: %s", q, exc)
-    return out
-
-
-def merge_candidates(*sets: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    merged: dict[str, dict[str, Any]] = {}
-    for s in sets:
-        for k, v in s.items():
-            ent = merged.setdefault(k.lower(), {"full_name": v["full_name"], "sources": []})
-            for src in v["sources"]:
-                if src not in ent["sources"]:
-                    ent["sources"].append(src)
-    return [merged[k] for k in sorted(merged)]
 
 
 # ---------------------------------------------------------------------------- metadata
@@ -174,6 +99,13 @@ def parse_cargo_pyo3(text: str, crate: str) -> list[str]:
     return _dep_versions(toml, crate)
 
 
+def parse_cargo_package(text: str) -> str | None:
+    try:
+        return (tomllib.loads(text).get("package") or {}).get("name")
+    except tomllib.TOMLDecodeError:
+        return None
+
+
 def inspect_repo(cfg: dict[str, Any], gh: GitHubClient, node: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
     """Verify PyO3 dependency + Rust/Python content. Returns (record, exclusion_reason)."""
     s1 = cfg["stage1"]
@@ -193,6 +125,7 @@ def inspect_repo(cfg: dict[str, Any], gh: GitHubClient, node: dict[str, Any]) ->
     manifests = [p for p in paths if p == "Cargo.toml" or p.endswith("/Cargo.toml")]
     versions: list[str] = []
     using: list[str] = []
+    crate_names: list[str] = []
     for m in manifests:
         raw = gh.get(f"repos/{full}/contents/{m}", {"ref": sha}, accept="application/vnd.github.raw+json", as_text=True)
         if raw["status"] >= 400 or not raw["data"]:
@@ -201,6 +134,9 @@ def inspect_repo(cfg: dict[str, Any], gh: GitHubClient, node: dict[str, Any]) ->
         if v:
             using.append(m)
             versions.extend(v)
+            pkg = parse_cargo_package(raw["data"])
+            if pkg:
+                crate_names.append(pkg)
     if not using:
         return None, f"no Cargo.toml declares a {s1['dependency_crate']} dependency"
     langs = {e["node"]["name"]: e["size"] for e in (node.get("languages") or {}).get("edges", [])}
@@ -210,6 +146,7 @@ def inspect_repo(cfg: dict[str, Any], gh: GitHubClient, node: dict[str, Any]) ->
         "stars": node["stargazerCount"],
         "pyo3_versions": sorted(set(versions)),
         "pyo3_manifests": using,
+        "crate_names": sorted(set(crate_names)),
         "default_branch": node["defaultBranchRef"]["name"],
         "commit_sha": sha,
         "last_commit_date": target.get("committedDate"),
@@ -219,6 +156,30 @@ def inspect_repo(cfg: dict[str, Any], gh: GitHubClient, node: dict[str, Any]) ->
         "tree_truncated": bool(tree["data"].get("truncated")),
     }
     return rec, None
+
+
+def check_published(cfg: dict[str, Any], crates: HttpClient, rec: dict[str, Any], known: set[str]) -> None:
+    """Set rec['published_on_crates_io'] (True/False/None=unknown) from the crates.io registry.
+
+    A crate counts as published for this repository if crates.io has a crate of that name whose
+    `repository` field points at the same GitHub repository."""
+    published: list[str] = []
+    unknown = False
+    for name in rec["crate_names"]:
+        if name in known:
+            published.append(name)
+            continue
+        try:
+            res = crates.get(f"crates/{name}")
+        except ApiError:
+            unknown = True
+            continue
+        if res["status"] == 200:
+            repo = repo_from_url(((res["data"] or {}).get("crate") or {}).get("repository"))
+            if repo and repo.lower() == rec["full_name"].lower():
+                published.append(name)
+    rec["crates_io_crates"] = published
+    rec["published_on_crates_io"] = True if published else (None if unknown else False)
 
 
 # ---------------------------------------------------------------------------- stage entry
@@ -241,7 +202,7 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
             p.unlink(missing_ok=True)
 
     log.info("stage1: discovering candidates")
-    candidates = merge_candidates(discover_crates_io(cfg, crates), discover_code_search(cfg, gh))
+    candidates = discover_all(cfg, gh, crates)
     write_jsonl(cand_path, candidates)
     max_repos = cfg["stage1"].get("max_repos")
     if max_repos:
@@ -252,6 +213,8 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
     todo = [c for c in candidates if not ck.is_done(c["full_name"].lower())]
     bs = cfg["github"]["graphql_batch_size"]
     by_name = {c["full_name"].lower(): c for c in candidates}
+    known_crates = {s["crate"] for c in candidates for s in c["sources"] if s["source"] == "crates.io"}
+    do_published = cfg["stage1"].get("discovery", {}).get("check_published", True)
     for i in range(0, len(todo), bs):
         batch = todo[i : i + bs]
         meta = fetch_metadata(gh, [c["full_name"] for c in batch])
@@ -266,7 +229,13 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
                     reason = f"API error while inspecting repository: {exc.status}"
             if rec:
                 rec["date_mined"] = mined
-                rec["discovery_sources"] = by_name[c["full_name"].lower()]["sources"]
+                srcs = by_name[c["full_name"].lower()]["sources"]
+                rec["discovery_sources"] = sorted({x["source"] for x in srcs})
+                rec["discovery_details"] = srcs
+                if do_published:
+                    check_published(cfg, crates, rec, known_crates)
+                else:
+                    rec["crates_io_crates"], rec["published_on_crates_io"] = [], None
                 append_jsonl(inc_path, [rec])
             else:
                 append_jsonl(exc_path, [{"full_name": c["full_name"], "reason": reason}])
@@ -281,9 +250,11 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
                 seen.add(r["full_name"].lower())
                 rows.append(r)
         write_jsonl(p, sorted(rows, key=lambda r: r["full_name"].lower()))
+    included = read_jsonl(inc_path)
     counts = {
         "repos_found": len(candidates),
-        "repos_included": len(read_jsonl(inc_path)),
+        "repos_included": len(included),
+        "repos_included_unpublished": sum(1 for r in included if r.get("published_on_crates_io") is False),
         "repos_excluded": len(read_jsonl(exc_path)),
     }
     log.info("stage1 done: %s", counts)

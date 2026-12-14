@@ -90,6 +90,25 @@ def check_config(cfg: dict[str, Any]) -> list[Result]:
     return out
 
 
+def check_discovery(cfg: dict[str, Any]) -> list[Result]:
+    from .discovery import enabled, read_extra_repos
+
+    names = ["crates_io", "code_search", "repo_search", "extra_repos"]
+    on = [n for n in names if enabled(cfg, n)]
+    if not on:
+        return [(FAIL, "stage1 discovery", "no discovery source enabled in stage1.discovery")]
+    out: list[Result] = [(PASS, "stage1 discovery", "enabled: " + ", ".join(on))]
+    if "crates_io" not in on:
+        out.append((WARN, "stage1 discovery", "crates.io disabled: published_on_crates_io is still checked per repo if check_published is true"))
+    if "extra_repos" in on:
+        f = Path(cfg["stage1"]["discovery"]["extra_repos"].get("file", ""))
+        if not f.is_file():
+            out.append((FAIL, "extra_repos file", f"{f} not found"))
+        else:
+            out.append((PASS, "extra_repos file", f"{f}: {len(read_extra_repos(f))} repositories"))
+    return out
+
+
 def check_github(cfg: dict[str, Any], offline: bool, env: dict[str, str], session: Any) -> list[Result]:
     g = cfg["github"]
     name = g.get("token_env", "")
@@ -219,7 +238,7 @@ def run_checks(cfg: dict[str, Any], offline: bool = False, env: dict[str, str] |
 
         session = requests.Session()
     root = root or Path(__file__).resolve().parent.parent
-    return (check_python() + check_dependencies() + check_config(cfg) + check_github(cfg, offline, env, session)
+    return (check_python() + check_dependencies() + check_config(cfg) + check_discovery(cfg) + check_github(cfg, offline, env, session)
             + check_llm(cfg, offline, env, session) + check_categories(cfg) + check_dirs(cfg)
             + check_git(root) + check_state(cfg))
 

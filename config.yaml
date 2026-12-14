@@ -33,11 +33,39 @@ stage1:
   require_rust: true
   require_python: true
   dependency_crate: pyo3
-  # repository-search discovery (GitHub code search on Cargo.toml / pyproject.toml)
-  code_search_queries:
-    - "pyo3 filename:Cargo.toml"
-    - "pyo3 filename:Cargo.toml path:/"
-  max_search_pages: 10               # GitHub code search caps at 1000 results per query
+  # Discovery sources are individually toggled. crates.io only knows published crates; the GitHub-native
+  # sources also find unpublished repositories. Every candidate is verified against its real Cargo.toml files.
+  discovery:
+    crates_io:
+      enabled: true
+    code_search:                     # GitHub code search; capped at 1000 results per query, so also sharded by file size
+      enabled: true
+      cargo_queries:
+        - "pyo3 filename:Cargo.toml"
+        - "\"dependencies.pyo3\" filename:Cargo.toml"
+        - "pyo3 git filename:Cargo.toml"
+        - "pyo3 path filename:Cargo.toml"
+        - "pyo3 workspace filename:Cargo.toml"
+      pyproject_queries:
+        - "maturin filename:pyproject.toml"
+        - "setuptools-rust filename:pyproject.toml"
+        - "setuptools-rust filename:setup.py"
+      size_buckets: ["<400", "400..800", "800..1600", "1600..3200", ">3200"]   # [] = no size sharding
+      max_pages: 10
+    repo_search:                     # repository search; sharded by star range, then creation date, to pass the 1000 cap
+      enabled: true
+      queries:
+        - "topic:pyo3"
+        - "topic:maturin"
+        - "topic:python-bindings language:Rust"
+        - "topic:rust-python language:Rust"
+        - "language:Rust topic:python"
+      max_stars: 1000000
+      created_from: "2008-01-01"
+    extra_repos:                     # optional file with one owner/name (or GitHub URL) per line; '#' comments
+      enabled: false
+      file: extra_repos.txt
+    check_published: true            # record whether each repo's crate(s) are on crates.io (cached lookups)
   max_repos: null                    # null = all qualifying repositories
   python_extensions: [".py", ".pyi"]
   rust_extensions: [".rs"]

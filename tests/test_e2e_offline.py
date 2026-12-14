@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from pipeline import provenance, stage1_repos, stage2_mine, stage3_filter, stage4_classify, stage5_validate
-from pipeline.common import DiskCache, GitHubClient, HttpClient
+from pipeline.common import DiskCache, GitHubClient, HttpClient, read_jsonl
 from tests.test_common import Resp
 
 RUST_PATCH = "@@ -1,3 +1,4 @@\n #[pymethods]\n-    fn get(&self) -> u32 {\n+    fn get(slf: PyRef<'_, Self>) -> u32 {"
@@ -138,7 +138,11 @@ def read(p):
 
 def test_offline_pipeline_end_to_end(cfg):
     counts, world = run_all(cfg)
-    assert counts["s1"] == {"repos_found": 3, "repos_included": 1, "repos_excluded": 2}
+    assert counts["s1"] == {"repos_found": 3, "repos_included": 1, "repos_included_unpublished": 0,
+                                "repos_excluded": 2}
+    repo = read_jsonl(Path(cfg["paths"]["interim_dir"]) / "repos.jsonl")[0]
+    assert repo["discovery_sources"] == ["code_search", "crates.io"]
+    assert repo["published_on_crates_io"] is True and repo["crate_names"] == ["fastlib"]
     assert counts["s2"]["candidates"] == 4  # issue 1, PR 2, issue 4, keyword commit abc
     assert counts["s3"] == {"candidates": 4, "deduplicated_bugs": 3, "filtered_kept": 2, "filtered_excluded": 1}
     assert counts["s4"] == {"classified": 2, "unclassified_other": 1}
