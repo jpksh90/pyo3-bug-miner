@@ -6,19 +6,26 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
+from .config import rx
 
-def keyword_regex(keyword: str) -> re.Pattern[str]:
-    """Case-insensitive; word boundaries are applied only where the keyword edge is a word char."""
+
+def keyword_regex(keyword: str, word_char_class: str, case_insensitive: bool) -> re.Pattern[str]:
+    """Word boundaries are applied only where the keyword edge is a word char (class from config `matching`)."""
     esc = re.escape(keyword)
-    pre = r"(?<![A-Za-z0-9_])" if re.match(r"\w", keyword) else ""
-    post = r"(?![A-Za-z0-9_])" if re.search(r"\w$", keyword) else ""
-    return re.compile(pre + esc + post, re.IGNORECASE)
+    pre = f"(?<![{word_char_class}])" if rx(f"[{word_char_class}]").match(keyword[:1]) else ""
+    post = f"(?![{word_char_class}])" if rx(f"[{word_char_class}]").match(keyword[-1:]) else ""
+    return re.compile(pre + esc + post, re.IGNORECASE if case_insensitive else 0)
 
 
 class KeywordMatcher:
-    def __init__(self, keywords: Iterable[str]):
+    def __init__(self, keywords: Iterable[str], word_char_class: str, case_insensitive: bool):
         self.keywords = list(keywords)
-        self._pats = [(k, keyword_regex(k)) for k in self.keywords]
+        self._pats = [(k, keyword_regex(k, word_char_class, case_insensitive)) for k in self.keywords]
+
+    @classmethod
+    def from_cfg(cls, cfg: dict[str, Any], keywords: Iterable[str]) -> "KeywordMatcher":
+        m = cfg["matching"]
+        return cls(keywords, m["word_char_class"], m["case_insensitive"])
 
     def matches(self, text: str | None) -> list[str]:
         if not text:

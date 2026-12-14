@@ -12,14 +12,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from .common import dir_for, get_logger
+from . import schema
+from .common import dir_for, fmt, get_logger, reason
 from .common.jsonl import read_jsonl, write_jsonl
 from .common.text import KeywordMatcher, write_csv
 
 log = get_logger()
-
-EXCLUSION_FIELDS = ["level", "stage", "repo", "candidate_id", "kind", "url", "title", "reason"]
-
 
 class UnionFind:
     def __init__(self) -> None:
@@ -46,11 +44,11 @@ def group_candidates(cands: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
         uf.find(c["id"])
         repo = c["repo"]
         for pn in c.get("linked_prs", []):
-            other = f"{repo}#pr-{pn}"
+            other = schema.item_id(repo, schema.KIND_PR, pn)
             if other in by_id:
                 uf.union(c["id"], other)
         for iss in c.get("linked_issues", []):
-            other = f"{repo}#issue-{iss}"
+            other = schema.item_id(repo, schema.KIND_ISSUE, iss)
             if other in by_id:
                 uf.union(c["id"], other)
         for sha in c.get("linked_shas", []):
@@ -65,11 +63,10 @@ def group_candidates(cands: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return [sorted(g, key=lambda c: c["id"]) for _, g in sorted(groups.items())]
 
 
-_PRIORITY = {"pr": 0, "issue": 1, "commit": 2}
-
-
-def merge_group(group: list[dict[str, Any]]) -> dict[str, Any]:
-    ordered = sorted(group, key=lambda c: (_PRIORITY[c["kind"]], c["id"]))
+def merge_group(cfg: dict[str, Any], group: list[dict[str, Any]]) -> dict[str, Any]:
+    s3 = cfg["stage3"]
+    priority = {k: i for i, k in enumerate(s3["dedupe_priority"])}
+    ordered = sorted(group, key=lambda c: (priority[c["kind"]], c["id"]))
     primary = ordered[0]
     files: dict[str, dict[str, Any]] = {}
     for c in ordered:
@@ -78,16 +75,18 @@ def merge_group(group: list[dict[str, Any]]) -> dict[str, Any]:
     created = [c["created_at"] for c in group if c.get("created_at")]
     texts = []
     for c in ordered:
-        t = f"[{c['kind'].upper()} {c.get('number') or c['id'].split('-')[-1][:8]}] {c.get('title') or ''}\n{c.get('body') or ''}".strip()
+        ref = c.get("number") or c["id"].split("-")[-1][: s3["short_id_length"]]
+        header = fmt(s3["text_header_format"], kind=c["kind"].upper(), ref=ref, title=c.get("title") or "")
+        t = f"{header}\n{c.get('body') or ''}".strip()
         texts.append(t)
     return {
         "bug_id": primary["id"],
         "repo": primary["repo"],
         "repo_commit_sha_at_mining": primary["repo_commit_sha_at_mining"],
         "member_ids": [c["id"] for c in ordered],
-        "issue_urls": [c["url"] for c in ordered if c["kind"] == "issue"],
-        "pr_urls": [c["url"] for c in ordered if c["kind"] == "pr"],
-        "commit_urls": [c["url"] for c in ordered if c["kind"] == "commit"],
+        "issue_urls": [c["url"] for c in ordered if c["kind"] == schema.KIND_ISSUE],
+        "pr_urls": [c["url"] for c in ordered if c["kind"] == schema.KIND_PR],
+        "commit_urls": [c["url"] for c in ordered if c["kind"] == schema.KIND_COMMIT],
         "url": primary["url"],
         "title": primary.get("title"),
         "text": "\n\n".join(texts),
@@ -102,34 +101,36 @@ def merge_group(group: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def changed_lines(patch: str) -> str:
-    return "\n".join(l[1:] for l in patch.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---")))
+def changed_lines(cfg: dict[str, Any], patch: str) -> str:
+    s3 = cfg["stage3"]
+    changed, headers = tuple(s3["diff_changed_prefixes"]), tuple(s3["diff_header_prefixes"])
+    return "\n".join(l[1:] for l in patch.splitlines() if l.startswith(changed) and not l.startswith(headers))
 
 
 def evaluate_bug(cfg: dict[str, Any], bug: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
     """Return (exclusion reason | None, evidence)."""
     s3 = cfg["stage3"]
-    rust = [f for f in bug["files"] if f["language"] == "rust"]
-    py = [f for f in bug["files"] if f["language"] == "python"]
+    rust = [f for f in bug["files"] if f["language"] == schema.LANG_RUST]
+    py = [f for f in bug["files"] if f["language"] == schema.LANG_PYTHON]
     ev: dict[str, Any] = {"n_rust_pyo3_files": len(rust), "n_python_files": len(py)}
     if s3["require_python_or_rust_pyo3_file"] and not bug["files"]:
-        return "no fix diff touching PyO3 Rust files or bound Python files", ev
-    rust_changed = "\n".join(changed_lines(f.get("patch") or "") for f in rust)
+        return reason(cfg, "stage3", "no_diff"), ev
+    rust_changed = "\n".join(changed_lines(cfg, f.get("patch") or "") for f in rust)
     # markers contain punctuation, so use plain substring counting rather than word boundaries
     bhits = sorted({m for m in s3["binding_rust_markers"] if m in rust_changed})
     ev["binding_markers"] = bhits
     if not rust:
-        return "fix does not change Rust code that uses PyO3", ev
+        return reason(cfg, "stage3", "no_rust"), ev
     if len(bhits) < s3["min_binding_hits"]:
-        return "fix does not modify binding code (no PyO3 macros/types or FFI-facing constructs in changed lines)", ev
-    boundary = KeywordMatcher(s3["boundary_keywords_in_text_or_diff"])
+        return reason(cfg, "stage3", "no_binding"), ev
+    boundary = KeywordMatcher.from_cfg(cfg, s3["boundary_keywords_in_text_or_diff"])
     haystack = bug["text"] + "\n" + "\n".join(bug["commit_messages"]) + "\n" + "\n".join(
-        changed_lines(f.get("patch") or "") for f in bug["files"]
+        changed_lines(cfg, f.get("patch") or "") for f in bug["files"]
     )
     kws = boundary.matches(haystack)
     ev["boundary_keywords"] = kws
     if len(kws) < s3["min_boundary_hits"]:
-        return "no evidence that the bug involves the Python-Rust boundary", ev
+        return reason(cfg, "stage3", "no_boundary"), ev
     return None, ev
 
 
@@ -138,27 +139,27 @@ def run(cfg: dict[str, Any], resume: bool = True) -> dict[str, int]:
     cands = read_jsonl(interim / "candidates.jsonl")
     exclusions: list[dict[str, Any]] = []
     for r in read_jsonl(interim / "repos_excluded.jsonl"):
-        exclusions.append({"level": "repository", "stage": "stage1", "repo": r["full_name"], "candidate_id": "",
-                           "kind": "repo", "url": f"https://github.com/{r['full_name']}", "title": "", "reason": r["reason"]})
+        exclusions.append({"level": schema.LEVEL_REPO, "stage": schema.STAGE_REPOS, "repo": r["full_name"], "candidate_id": "",
+                           "kind": "repo", "url": fmt(cfg["stage1"]["repo_url_template"], repo=r["full_name"]), "title": "", "reason": r["reason"]})
     groups = group_candidates(cands)
     kept: list[dict[str, Any]] = []
     for g in groups:
-        bug = merge_group(g)
+        bug = merge_group(cfg, g)
         for c in g:
             if c["id"] != bug["bug_id"]:
-                exclusions.append({"level": "candidate", "stage": "stage3_dedupe", "repo": c["repo"], "candidate_id": c["id"],
+                exclusions.append({"level": schema.LEVEL_CANDIDATE, "stage": schema.STAGE_DEDUPE, "repo": c["repo"], "candidate_id": c["id"],
                                    "kind": c["kind"], "url": c["url"], "title": c.get("title"),
-                                   "reason": f"duplicate report of the same fix; merged into {bug['bug_id']}"})
-        reason, ev = evaluate_bug(cfg, bug)
+                                   "reason": reason(cfg, "stage3", "duplicate", primary=bug["bug_id"])})
+        why, ev = evaluate_bug(cfg, bug)
         bug["evidence"] = ev
-        if reason:
-            exclusions.append({"level": "bug", "stage": "stage3_filter", "repo": bug["repo"], "candidate_id": bug["bug_id"],
-                               "kind": "bug", "url": bug["url"], "title": bug["title"], "reason": reason})
+        if why:
+            exclusions.append({"level": schema.LEVEL_BUG, "stage": schema.STAGE_FILTER, "repo": bug["repo"], "candidate_id": bug["bug_id"],
+                               "kind": schema.LEVEL_BUG, "url": bug["url"], "title": bug["title"], "reason": why})
         else:
             kept.append(bug)
     write_jsonl(interim / "bugs_filtered.jsonl", kept)
     write_jsonl(interim / "exclusions.jsonl", exclusions)
-    write_csv(final / "exclusions.csv", exclusions, EXCLUSION_FIELDS)
+    write_csv(final / "exclusions.csv", exclusions, schema.EXCLUSION_FIELDS)
     counts = {"candidates": len(cands), "deduplicated_bugs": len(groups), "filtered_kept": len(kept),
               "filtered_excluded": len(groups) - len(kept)}
     log.info("stage3 done: %s", counts)

@@ -17,6 +17,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from pipeline.common.config import load_config
+
 
 def cohen_kappa(a: list[str], b: list[str]) -> float | None:
     """Cohen's kappa. Returns None when undefined (no items)."""
@@ -78,7 +80,7 @@ def compare(rows: list[dict[str, str]], first: str, second: str, level: str) -> 
     }
 
 
-def load_joined(sample_path: str | Path, key_path: str | Path) -> list[dict[str, str]]:
+def load_joined(sample_path: str | Path, key_path: str | Path, agent_prefix: str) -> list[dict[str, str]]:
     with open(key_path, encoding="utf-8", newline="") as fh:
         key = {r["bug_id"]: r for r in csv.DictReader(fh)}
     rows = []
@@ -86,29 +88,31 @@ def load_joined(sample_path: str | Path, key_path: str | Path) -> list[dict[str,
         for r in csv.DictReader(fh):
             k = key.get(r["bug_id"], {})
             r = dict(r)
-            r["agent_category"] = k.get("agent_category", "")
-            r["agent_sub_category"] = k.get("agent_sub_category", "")
+            for col in ("category", "sub_category"):
+                r[f"{agent_prefix}_{col}"] = k.get(f"{agent_prefix}_{col}", "")
             rows.append(r)
     return rows
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--sample", default="data/final/validation_sample.csv")
-    ap.add_argument("--key", default="data/interim/validation_key.csv")
+    ap.add_argument("--config", default="config.yaml", help="supplies labeller/agent column prefixes and default paths")
+    ap.add_argument("--sample", default=None, help="default: <final_dir>/validation_sample.csv")
+    ap.add_argument("--key", default=None, help="default: <interim_dir>/validation_key.csv")
     ap.add_argument("--level", choices=["category", "sub_category"], default="category")
-    ap.add_argument("--out", default="data/final/agreement.json")
+    ap.add_argument("--out", default=None, help="default: <final_dir>/agreement.json")
     args = ap.parse_args(argv)
-    rows = load_joined(args.sample, args.key)
-    res = {
-        "level": args.level,
-        "labeller1_vs_labeller2": compare(rows, "labeller1", "labeller2", args.level),
-        "labeller1_vs_agent": compare(rows, "labeller1", "agent", args.level),
-        "labeller2_vs_agent": compare(rows, "labeller2", "agent", args.level),
-    }
+    cfg = load_config(args.config)
+    final, interim = Path(cfg["paths"]["final_dir"]), Path(cfg["paths"]["interim_dir"])
+    labellers, agent = cfg["stage5"]["labellers"], cfg["stage5"]["agent_prefix"]
+    args.out = args.out or str(final / "agreement.json")
+    rows = load_joined(args.sample or final / "validation_sample.csv", args.key or interim / "validation_key.csv", agent)
+    pairs = [(a, b) for i, a in enumerate(labellers) for b in labellers[i + 1:]] + [(lab, agent) for lab in labellers]
+    res = {"level": args.level, **{f"{a}_vs_{b}": compare(rows, a, b, args.level) for a, b in pairs}}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(res, indent=2), encoding="utf-8")
-    for k in ("labeller1_vs_labeller2", "labeller1_vs_agent", "labeller2_vs_agent"):
+    for a, b in pairs:
+        k = f"{a}_vs_{b}"
         r = res[k]
         kap = "n/a" if r["cohens_kappa"] is None else f"{r['cohens_kappa']:.3f}"
         print(f"{k}: n={r['n']} kappa={kap}")

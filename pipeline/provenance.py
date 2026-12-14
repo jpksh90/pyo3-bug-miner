@@ -73,6 +73,7 @@ def write(cfg: dict[str, Any], run_info: dict[str, Any] | None = None) -> Path:
             "models_served": sorted({r.get("classifier_model_served") for r in classified if r.get("classifier_model_served")}),
             "base_url": cfg["stage4"]["base_url"],
             "temperature": cfg["stage4"]["temperature"],
+            "prompt_files": {"system": cfg["stage4"]["system_prompt_file"], "user": cfg["stage4"]["user_prompt_file"]},
             "prompt_sha256": next((r["prompt_sha256"] for r in classified if r.get("prompt_sha256")), None),
             "prompt": prompt_file.read_text(encoding="utf-8") if prompt_file.exists() else None,
         },

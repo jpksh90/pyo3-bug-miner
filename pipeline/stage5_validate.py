@@ -15,15 +15,11 @@ import random
 from collections import defaultdict
 from typing import Any
 
+from . import schema
 from .common import dir_for, get_logger
 from .common.text import read_csv, write_csv
 
 log = get_logger()
-
-SAMPLE_FIELDS = ["bug_id", "url", "repo", "title", "labeller1_category", "labeller1_sub_category",
-                 "labeller2_category", "labeller2_sub_category", "labeller_notes"]
-KEY_FIELDS = ["bug_id", "agent_category", "agent_sub_category", "agent_confidence"]
-
 
 def sample_size(n: int, fraction: float, minimum: int) -> int:
     return min(n, max(minimum, math.ceil(fraction * n)))
@@ -74,14 +70,15 @@ def run(cfg: dict[str, Any], resume: bool = True) -> dict[str, int]:
     s5 = cfg["stage5"]
     final, interim = dir_for(cfg, "final"), dir_for(cfg, "interim")
     rows = read_csv(final / "bugs.csv")
-    key = {"category": "category"}.get(s5.get("stratify_by", "category"), s5.get("stratify_by", "category"))
+    key = s5["stratify_by"]
     log.info("stage5: sampling with seed=%s fraction=%s min=%s from %d bugs", s5["seed"], s5["sample_fraction"], s5["min_sample_size"], len(rows))
     chosen = draw_sample(rows, key, s5["sample_fraction"], s5["min_sample_size"], int(s5["seed"]))
     sample = [{"bug_id": r["bug_id"], "url": r["url"], "repo": r["repo"], "title": r["title"]} for r in chosen]
-    keyrows = [{"bug_id": r["bug_id"], "agent_category": r["category"], "agent_sub_category": r["sub_category"],
-                "agent_confidence": r["confidence"]} for r in chosen]
-    write_csv(final / "validation_sample.csv", sample, SAMPLE_FIELDS)
-    write_csv(interim / "validation_key.csv", keyrows, KEY_FIELDS)
+    ap = s5["agent_prefix"]
+    keyrows = [{"bug_id": r["bug_id"], f"{ap}_category": r["category"], f"{ap}_sub_category": r["sub_category"],
+                f"{ap}_confidence": r["confidence"]} for r in chosen]
+    write_csv(final / "validation_sample.csv", sample, schema.sample_fields(s5["labellers"]))
+    write_csv(interim / "validation_key.csv", keyrows, schema.key_fields(ap))
     strata_counts: dict[str, int] = defaultdict(int)
     for r in chosen:
         strata_counts[r[key]] += 1

@@ -4,17 +4,15 @@ from __future__ import annotations
 import os
 import re
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import requests
 
 from .cache import DiskCache, cache_key
+from .config import endpoint
 from .log import get_logger
 
 log = get_logger()
-
-_NEGATIVE_STATUS = {404, 409, 410, 422, 451}  # deterministic client errors worth caching
-
 
 class ApiError(RuntimeError):
     def __init__(self, status: int, url: str, message: str = ""):
@@ -46,6 +44,8 @@ class HttpClient:
         backoff_max: float = 900.0,
         timeout: float = 60.0,
         min_interval: float = 0.0,
+        negative_statuses: Iterable[int] = (),
+        retry_after_header: str = "Retry-After",
         session: Any = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
@@ -58,6 +58,8 @@ class HttpClient:
         self.backoff_max = backoff_max
         self.timeout = timeout
         self.min_interval = min_interval
+        self.negative_statuses = set(negative_statuses)
+        self.retry_after_header = retry_after_header
         self.session = session or requests.Session()
         self._sleep = sleep
         self._clock = clock
@@ -78,7 +80,7 @@ class HttpClient:
         return None
 
     def _retry_after(self, resp: Any, attempt: int) -> float:
-        ra = resp.headers.get("Retry-After")
+        ra = resp.headers.get(self.retry_after_header)
         if ra and ra.strip().isdigit():
             return min(self.backoff_max, float(ra) + 1)
         return min(self.backoff_max, self.backoff_base * 2**attempt)
@@ -140,7 +142,7 @@ class HttpClient:
         if last is None:
             raise ApiError(0, url, "no response after retries")
         status = last.status_code
-        if status >= 400 and status not in _NEGATIVE_STATUS:
+        if status >= 400 and status not in self.negative_statuses:
             raise ApiError(status, url, getattr(last, "text", ""))
         if as_text:
             data: Any = last.text
@@ -163,9 +165,9 @@ class GitHubClient(HttpClient):
         g = cfg["github"]
         token = os.environ.get(g["token_env"], "")
         headers = {
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": g.get("user_agent", "pyo3-bug-miner"),
+            "Accept": g["accept_header"],
+            "X-GitHub-Api-Version": g["api_version"],
+            "User-Agent": g["user_agent"],
         }
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -176,10 +178,15 @@ class GitHubClient(HttpClient):
         kw.setdefault("backoff_base", g["backoff_base_seconds"])
         kw.setdefault("backoff_max", g["backoff_max_seconds"])
         kw.setdefault("timeout", g["timeout_seconds"])
+        kw.setdefault("negative_statuses", g["negative_cache_statuses"])
+        kw.setdefault("retry_after_header", g["retry_after_header"])
         super().__init__(g["api_url"], cache=cache, headers=headers, **kw)
         self.graphql_url = g["graphql_url"]
         self.per_page = g["per_page"]
         self.min_remaining = g["min_remaining_before_sleep"]
+        self.cfg = cfg
+        self._rate_limit_statuses = set(g["rate_limit_statuses"])
+        self._secondary_markers = [m.lower() for m in g["secondary_limit_markers"]]
         self._remaining: int | None = None
         self._reset: float | None = None
 
@@ -202,7 +209,7 @@ class GitHubClient(HttpClient):
 
     def _wait_seconds(self, resp: Any, attempt: int) -> float | None:
         status = resp.status_code
-        if status in (403, 429):
+        if status in self._rate_limit_statuses:
             body = ""
             try:
                 body = resp.text.lower()
@@ -211,12 +218,15 @@ class GitHubClient(HttpClient):
             rem = resp.headers.get("X-RateLimit-Remaining")
             if rem == "0" and resp.headers.get("X-RateLimit-Reset"):
                 return min(self.backoff_max, max(1.0, float(resp.headers["X-RateLimit-Reset"]) - self._clock() + 1))
-            if resp.headers.get("Retry-After") or "secondary rate limit" in body or "abuse" in body or status == 429:
+            if resp.headers.get(self.retry_after_header) or any(m in body for m in self._secondary_markers) or status == 429:
                 return self._retry_after(resp, attempt)
             return None  # genuine 403 (permissions) -> surface as error
         return super()._wait_seconds(resp, attempt)
 
     # ------------------------------------------------------------------
+    def endpoint(self, name: str, **kw: Any) -> str:
+        return endpoint(self.cfg, "github", name, **kw)
+
     def paginate(self, path: str, params: dict[str, Any] | None = None, max_pages: int | None = None,
                  list_key: str | None = None):
         """Yield items from a paginated REST list endpoint, following Link headers."""

@@ -14,29 +14,24 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from .common import Checkpoint, DiskCache, GitHubClient, HttpClient, ApiError, dir_for, get_logger
+from .common import Checkpoint, DiskCache, GitHubClient, HttpClient, ApiError, dir_for, endpoint, get_logger, reason
 from .common.jsonl import append_jsonl, read_jsonl, write_jsonl
 from .common.text import utcnow_iso
+from . import schema
 from .discovery import discover_all, merge_candidates, repo_from_url  # noqa: F401  (re-exported)
 
 log = get_logger()
 
-META_FIELDS = """
-  nameWithOwner url stargazerCount isFork isArchived isPrivate
-  defaultBranchRef { name target { ... on Commit { oid committedDate } } }
-  languages(first: 30) { edges { size node { name } } }
-"""
-
-
 # ---------------------------------------------------------------------------- metadata
-def fetch_metadata(gh: GitHubClient, names: list[str]) -> dict[str, dict[str, Any] | None]:
+def fetch_metadata(cfg: dict[str, Any], gh: GitHubClient, names: list[str]) -> dict[str, dict[str, Any] | None]:
     """Batched GraphQL lookup; returns {lowercase full name: node or None}."""
+    fields = cfg["stage1"]["graphql_repo_fields"]
     parts, variables, decl = [], {}, []
     for i, n in enumerate(names):
         owner, name = n.split("/", 1)
         decl += [f"$o{i}: String!", f"$n{i}: String!"]
         variables[f"o{i}"], variables[f"n{i}"] = owner, name
-        parts.append(f"r{i}: repository(owner: $o{i}, name: $n{i}) {{ {META_FIELDS} }}")
+        parts.append(f"r{i}: repository(owner: $o{i}, name: $n{i}) {{ {fields} }}")
     query = f"query({', '.join(decl)}) {{ {' '.join(parts)} }}"
     res = gh.graphql(query, variables)
     data = res.get("data") or {}
@@ -47,56 +42,57 @@ def evaluate_metadata(cfg: dict[str, Any], node: dict[str, Any] | None) -> str |
     """Return an exclusion reason or None if the repository passes the metadata criteria."""
     s1 = cfg["stage1"]
     if not node:
-        return "repository not found or inaccessible"
+        return reason(cfg, "stage1", "not_found")
     if node.get("isPrivate"):
-        return "private repository"
+        return reason(cfg, "stage1", "private")
     if s1["exclude_forks"] and node.get("isFork"):
-        return "fork"
+        return reason(cfg, "stage1", "fork")
     if s1["exclude_archived"] and node.get("isArchived"):
-        return "archived"
+        return reason(cfg, "stage1", "archived")
     if node.get("stargazerCount", 0) < s1["min_stars"]:
-        return f"fewer than {s1['min_stars']} stars"
+        return reason(cfg, "stage1", "min_stars", min_stars=s1["min_stars"])
     target = ((node.get("defaultBranchRef") or {}).get("target")) or {}
     last = target.get("committedDate")
     if not last:
-        return "no commits on default branch"
+        return reason(cfg, "stage1", "no_commits")
     if last[:10] <= str(s1["last_commit_after"])[:10]:
-        return f"last commit {last[:10]} not after {s1['last_commit_after']}"
+        return reason(cfg, "stage1", "stale", last=last[:10], cutoff=s1["last_commit_after"])
     return None
 
 
 # ---------------------------------------------------------------------------- repo content checks
-def _dep_versions(toml: dict[str, Any], crate: str) -> list[str]:
+def _dep_versions(cfg: dict[str, Any], toml: dict[str, Any], crate: str) -> list[str]:
+    cargo = cfg["stage1"]["cargo"]
+    labels = cargo["version_labels"]
     found: list[str] = []
 
     def from_table(tbl: Any) -> None:
         if not isinstance(tbl, dict):
             return
-        for key in (crate,):
-            if key in tbl:
-                v = tbl[key]
-                if isinstance(v, str):
-                    found.append(v)
-                elif isinstance(v, dict):
-                    found.append(str(v.get("version") or ("workspace" if v.get("workspace") else v.get("git") or "unspecified")))
+        if crate in tbl:
+            v = tbl[crate]
+            if isinstance(v, str):
+                found.append(v)
+            elif isinstance(v, dict):
+                found.append(str(v.get("version") or (labels["workspace"] if v.get("workspace") else v.get("git") or labels["unspecified"])))
 
-    sections = ["dependencies", "dev-dependencies", "build-dependencies"]
+    sections = cargo["dependency_sections"]
     for s in sections:
         from_table(toml.get(s))
-    from_table((toml.get("workspace") or {}).get("dependencies"))
-    for t in (toml.get("target") or {}).values():
+    from_table((toml.get(cargo["workspace_table"]) or {}).get(cargo["workspace_dependency_section"]))
+    for t in (toml.get(cargo["target_table"]) or {}).values():
         if isinstance(t, dict):
             for s in sections:
                 from_table(t.get(s))
     return found
 
 
-def parse_cargo_pyo3(text: str, crate: str) -> list[str]:
+def parse_cargo_pyo3(cfg: dict[str, Any], text: str, crate: str) -> list[str]:
     try:
         toml = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return []
-    return _dep_versions(toml, crate)
+    return _dep_versions(cfg, toml, crate)
 
 
 def parse_cargo_package(text: str) -> str | None:
@@ -112,25 +108,27 @@ def inspect_repo(cfg: dict[str, Any], gh: GitHubClient, node: dict[str, Any]) ->
     full = node["nameWithOwner"]
     target = node["defaultBranchRef"]["target"]
     sha = target["oid"]
-    tree = gh.get(f"repos/{full}/git/trees/{sha}", {"recursive": "1"})
+    tree = gh.get(endpoint(cfg, "github", "git_tree", repo=full, sha=sha), {"recursive": "1"})
     if tree["status"] >= 400 or not tree["data"]:
-        return None, "could not read repository tree"
+        return None, reason(cfg, "stage1", "tree_unreadable")
     paths = [e["path"] for e in tree["data"].get("tree", []) if e.get("type") == "blob"]
     rust = [p for p in paths if p.endswith(tuple(s1["rust_extensions"]))]
     py = [p for p in paths if p.endswith(tuple(s1["python_extensions"]))]
     if s1["require_rust"] and not rust:
-        return None, "no Rust source files"
+        return None, reason(cfg, "stage1", "no_rust")
     if s1["require_python"] and not py:
-        return None, "no Python source files"
-    manifests = [p for p in paths if p == "Cargo.toml" or p.endswith("/Cargo.toml")]
+        return None, reason(cfg, "stage1", "no_python")
+    mf = s1["cargo"]["manifest_filename"]
+    manifests = [p for p in paths if p == mf or p.endswith("/" + mf)]
     versions: list[str] = []
     using: list[str] = []
     crate_names: list[str] = []
     for m in manifests:
-        raw = gh.get(f"repos/{full}/contents/{m}", {"ref": sha}, accept="application/vnd.github.raw+json", as_text=True)
+        raw = gh.get(endpoint(cfg, "github", "contents", repo=full, path=m), {"ref": sha},
+                     accept=cfg["github"]["raw_accept_header"], as_text=True)
         if raw["status"] >= 400 or not raw["data"]:
             continue
-        v = parse_cargo_pyo3(raw["data"], s1["dependency_crate"])
+        v = parse_cargo_pyo3(cfg, raw["data"], s1["dependency_crate"])
         if v:
             using.append(m)
             versions.extend(v)
@@ -138,7 +136,7 @@ def inspect_repo(cfg: dict[str, Any], gh: GitHubClient, node: dict[str, Any]) ->
             if pkg:
                 crate_names.append(pkg)
     if not using:
-        return None, f"no Cargo.toml declares a {s1['dependency_crate']} dependency"
+        return None, reason(cfg, "stage1", "no_dependency", manifest=mf, crate=s1["dependency_crate"])
     langs = {e["node"]["name"]: e["size"] for e in (node.get("languages") or {}).get("edges", [])}
     rec = {
         "full_name": full,
@@ -170,12 +168,12 @@ def check_published(cfg: dict[str, Any], crates: HttpClient, rec: dict[str, Any]
             published.append(name)
             continue
         try:
-            res = crates.get(f"crates/{name}")
+            res = crates.get(endpoint(cfg, "crates_io", "crate", crate=name))
         except ApiError:
             unknown = True
             continue
         if res["status"] == 200:
-            repo = repo_from_url(((res["data"] or {}).get("crate") or {}).get("repository"))
+            repo = repo_from_url(cfg, ((res["data"] or {}).get("crate") or {}).get("repository"))
             if repo and repo.lower() == rec["full_name"].lower():
                 published.append(name)
     rec["crates_io_crates"] = published
@@ -192,8 +190,9 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
         c = cfg["crates_io"]
         crates = HttpClient(
             c["api_url"], cache=DiskCache(raw / "crates_io"),
-            headers={"User-Agent": cfg["github"].get("user_agent", "pyo3-bug-miner"), "Accept": "application/json"},
-            min_interval=c["min_interval_seconds"],
+            headers={"User-Agent": cfg["github"]["user_agent"], "Accept": cfg["github"]["accept_header"]},
+            min_interval=c["min_interval_seconds"], negative_statuses=cfg["github"]["negative_cache_statuses"],
+            retry_after_header=cfg["github"]["retry_after_header"],
         )
     cand_path, inc_path, exc_path = interim / "repos_candidates.jsonl", interim / "repos.jsonl", interim / "repos_excluded.jsonl"
     ck = Checkpoint(interim / "stage1.checkpoint.json", resume=resume)
@@ -204,7 +203,7 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
     log.info("stage1: discovering candidates")
     candidates = discover_all(cfg, gh, crates)
     write_jsonl(cand_path, candidates)
-    max_repos = cfg["stage1"].get("max_repos")
+    max_repos = cfg["stage1"]["max_repos"]
     if max_repos:
         candidates = candidates[: int(max_repos)]
     log.info("stage1: %d candidate repositories", len(candidates))
@@ -213,20 +212,20 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
     todo = [c for c in candidates if not ck.is_done(c["full_name"].lower())]
     bs = cfg["github"]["graphql_batch_size"]
     by_name = {c["full_name"].lower(): c for c in candidates}
-    known_crates = {s["crate"] for c in candidates for s in c["sources"] if s["source"] == "crates.io"}
-    do_published = cfg["stage1"].get("discovery", {}).get("check_published", True)
+    known_crates = {s["crate"] for c in candidates for s in c["sources"] if s["source"] == schema.SRC_CRATES_IO}
+    do_published = cfg["stage1"]["discovery"]["check_published"]
     for i in range(0, len(todo), bs):
         batch = todo[i : i + bs]
-        meta = fetch_metadata(gh, [c["full_name"] for c in batch])
+        meta = fetch_metadata(cfg, gh, [c["full_name"] for c in batch])
         for c in batch:
             node = meta.get(c["full_name"].lower())
-            reason = evaluate_metadata(cfg, node)
+            why = evaluate_metadata(cfg, node)
             rec = None
-            if reason is None:
+            if why is None:
                 try:
-                    rec, reason = inspect_repo(cfg, gh, node)  # type: ignore[arg-type]
+                    rec, why = inspect_repo(cfg, gh, node)  # type: ignore[arg-type]
                 except ApiError as exc:
-                    reason = f"API error while inspecting repository: {exc.status}"
+                    why = reason(cfg, "stage1", "api_error", status=exc.status)
             if rec:
                 rec["date_mined"] = mined
                 srcs = by_name[c["full_name"].lower()]["sources"]
@@ -238,7 +237,7 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
                     rec["crates_io_crates"], rec["published_on_crates_io"] = [], None
                 append_jsonl(inc_path, [rec])
             else:
-                append_jsonl(exc_path, [{"full_name": c["full_name"], "reason": reason}])
+                append_jsonl(exc_path, [{"full_name": c["full_name"], "reason": why}])
             ck.mark_done(c["full_name"].lower())
         log.info("stage1: %d/%d repositories evaluated", min(i + bs, len(todo)), len(todo))
 

@@ -12,20 +12,17 @@ Checkpoint: after every repository.
 """
 from __future__ import annotations
 
-import re
 from typing import Any
 
-from .common import Checkpoint, DiskCache, GitHubClient, ApiError, dir_for, get_logger
+from . import schema
+from .common import Checkpoint, DiskCache, GitHubClient, ApiError, dir_for, endpoint, get_logger, rx
 from .common.jsonl import append_jsonl, read_jsonl, write_jsonl
 from .common.text import KeywordMatcher
 
 log = get_logger()
 
-CLOSING_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[\w.\-]+/[\w.\-]+)?#(\d+)", re.IGNORECASE)
-
-
-def closing_refs(text: str | None) -> list[int]:
-    return sorted({int(n) for n in CLOSING_RE.findall(text or "")})
+def closing_refs(cfg: dict[str, Any], text: str | None) -> list[int]:
+    return sorted({int(n) for n in rx(cfg["stage2"]["closing_keyword_regex"]).findall(text or "")})
 
 
 def pyo3_dirs(repo: dict[str, Any]) -> list[str]:
@@ -39,15 +36,15 @@ def pyo3_dirs(repo: dict[str, Any]) -> list[str]:
 
 
 def classify_file(cfg: dict[str, Any], repo: dict[str, Any], f: dict[str, Any]) -> str | None:
-    """Return 'rust' (uses PyO3), 'python', or None when the file is irrelevant."""
+    """Return the language label (Rust file using PyO3, or Python file), or None when the file is irrelevant."""
     s1, s2 = cfg["stage1"], cfg["stage2"]
     name = f.get("filename", "")
     if name.endswith(tuple(s1["python_extensions"])):
-        return "python"
+        return schema.LANG_PYTHON
     if name.endswith(tuple(s1["rust_extensions"])):
         patch = f.get("patch") or ""
         if any(m in patch for m in s2["pyo3_file_markers"]) or any(name.startswith(d) for d in pyo3_dirs(repo)):
-            return "rust"
+            return schema.LANG_RUST
     return None
 
 
@@ -75,7 +72,7 @@ class RepoMiner:
     def __init__(self, cfg: dict[str, Any], gh: GitHubClient, repo: dict[str, Any]):
         self.cfg, self.gh, self.repo = cfg, gh, repo
         self.name = repo["full_name"]
-        self.matcher = KeywordMatcher(cfg["stage2"]["keywords"])
+        self.matcher = KeywordMatcher.from_cfg(cfg, cfg["stage2"]["keywords"])
         self.fields = set(cfg["stage2"]["match_fields"])
         self._commit_cache: dict[str, dict[str, Any]] = {}
         self._pr_cache: dict[int, dict[str, Any] | None] = {}
@@ -97,21 +94,21 @@ class RepoMiner:
 
     def commit(self, sha: str) -> dict[str, Any] | None:
         if sha not in self._commit_cache:
-            r = self.gh.get(f"repos/{self.name}/commits/{sha}")
+            r = self.gh.get(endpoint(self.cfg, "github", "commit", repo=self.name, sha=sha))
             self._commit_cache[sha] = r["data"] if r["status"] < 400 else None  # type: ignore[assignment]
         return self._commit_cache[sha]
 
     def pr(self, number: int) -> dict[str, Any] | None:
         if number not in self._pr_cache:
-            r = self.gh.get(f"repos/{self.name}/pulls/{number}")
+            r = self.gh.get(endpoint(self.cfg, "github", "pull", repo=self.name, number=number))
             self._pr_cache[number] = r["data"] if r["status"] < 400 else None
         return self._pr_cache[number]
 
     def pr_files(self, number: int) -> list[dict[str, Any]]:
-        return list(self.gh.paginate(f"repos/{self.name}/pulls/{number}/files"))
+        return list(self.gh.paginate(endpoint(self.cfg, "github", "pull_files", repo=self.name, number=number)))
 
     def pr_commits(self, number: int) -> list[dict[str, Any]]:
-        return list(self.gh.paginate(f"repos/{self.name}/pulls/{number}/commits"))
+        return list(self.gh.paginate(endpoint(self.cfg, "github", "pull_commits", repo=self.name, number=number)))
 
     def commit_files(self, sha: str) -> list[dict[str, Any]]:
         c = self.commit(sha)
@@ -119,7 +116,7 @@ class RepoMiner:
 
     def base_record(self, kind: str, ident: str, url: str) -> dict[str, Any]:
         return {
-            "id": f"{self.name}#{kind}-{ident}", "repo": self.name, "kind": kind, "url": url,
+            "id": schema.item_id(self.name, kind, ident), "repo": self.name, "kind": kind, "url": url,
             "repo_commit_sha_at_mining": self.repo["commit_sha"],
         }
 
@@ -128,14 +125,14 @@ class RepoMiner:
         s2 = self.cfg["stage2"]
         out: list[dict[str, Any]] = []
         n = 0
-        for it in self.gh.paginate(f"repos/{self.name}/issues", {"state": "closed", "sort": "created", "direction": "asc"}):
+        for it in self.gh.paginate(endpoint(self.cfg, "github", "issues", repo=self.name), dict(s2["issue_query_params"])):
             labels = [l["name"] if isinstance(l, dict) else str(l) for l in it.get("labels", [])]
             title, body = it.get("title") or "", it.get("body") or ""
             is_pr = "pull_request" in it
             if is_pr:
                 if not (it.get("pull_request") or {}).get("merged_at"):
                     continue
-            elif s2["skip_not_planned_issues"] and it.get("state_reason") == "not_planned":
+            elif it.get("state_reason") in s2["skip_state_reasons"]:
                 continue
             hits = self.match(title, body, labels)
             if not hits:
@@ -149,7 +146,7 @@ class RepoMiner:
 
     def mine_pr(self, it: dict[str, Any], labels: list[str], hits: list[str]) -> dict[str, Any]:
         num = it["number"]
-        rec = self.base_record("pr", str(num), it["html_url"])
+        rec = self.base_record(schema.KIND_PR, str(num), it["html_url"])
         shas = [c["sha"] for c in self.pr_commits(num)]
         pr = self.pr(num) or {}
         if pr.get("merge_commit_sha"):
@@ -160,7 +157,7 @@ class RepoMiner:
             "created_at": it.get("created_at"), "closed_at": it.get("closed_at"),
             "merged_at": (it.get("pull_request") or {}).get("merged_at"),
             "matched_keywords": hits, "linked_shas": sorted(set(shas)),
-            "linked_prs": [], "linked_issues": closing_refs((it.get("title") or "") + "\n" + (it.get("body") or "")),
+            "linked_prs": [], "linked_issues": closing_refs(self.cfg, (it.get("title") or "") + "\n" + (it.get("body") or "")),
             "merge_commit_sha": pr.get("merge_commit_sha"), "files": files,
             "commit_messages": [], "commit_dates": [],
         })
@@ -168,14 +165,15 @@ class RepoMiner:
 
     def mine_issue(self, it: dict[str, Any], labels: list[str], hits: list[str]) -> dict[str, Any]:
         num = it["number"]
-        rec = self.base_record("issue", str(num), it["html_url"])
+        rec = self.base_record(schema.KIND_ISSUE, str(num), it["html_url"])
         shas: list[str] = []
         prs: list[int] = []
-        for ev in self.gh.paginate(f"repos/{self.name}/issues/{num}/timeline"):
+        tl = self.cfg["stage2"]["timeline"]
+        for ev in self.gh.paginate(endpoint(self.cfg, "github", "issue_timeline", repo=self.name, number=num)):
             e = ev.get("event")
-            if e in ("closed", "referenced") and ev.get("commit_id"):
+            if e in tl["commit_events"] and ev.get("commit_id"):
                 shas.append(ev["commit_id"])
-            elif e == "cross-referenced":
+            elif e == tl["crossref_event"]:
                 src = (ev.get("source") or {}).get("issue") or {}
                 repo_full = ((src.get("repository") or {}).get("full_name") or "").lower()
                 if "pull_request" in src and repo_full == self.name.lower():
@@ -206,24 +204,24 @@ class RepoMiner:
         s2 = self.cfg["stage2"]
         out: list[dict[str, Any]] = []
         params = {"sha": self.repo.get("default_branch")}
-        for c in self.gh.paginate(f"repos/{self.name}/commits", params, max_pages=s2.get("commit_scan_max_pages")):
+        for c in self.gh.paginate(endpoint(self.cfg, "github", "commits", repo=self.name), params, max_pages=s2["commit_scan_max_pages"]):
             sha = c["sha"]
-            if sha in already_linked or len(c.get("parents", [])) > 1:
+            if sha in already_linked or (s2["skip_merge_commits"] and len(c.get("parents", [])) > 1):
                 continue
             msg = (c.get("commit") or {}).get("message") or ""
             hits = self.matcher.matches(msg)
             if not hits:
                 continue
             files = restrict_files(self.cfg, self.repo, self.commit_files(sha))
-            if not any(f["language"] == "rust" for f in files):
+            if not any(f["language"] == schema.LANG_RUST for f in files):
                 continue  # must touch PyO3 files
             first = msg.split("\n", 1)
-            rec = self.base_record("commit", sha, c.get("html_url", ""))
+            rec = self.base_record(schema.KIND_COMMIT, sha, c.get("html_url", ""))
             rec.update({
                 "number": None, "title": first[0], "body": first[1].strip() if len(first) > 1 else "", "labels": [],
                 "created_at": ((c.get("commit") or {}).get("author") or {}).get("date"), "closed_at": None, "merged_at": None,
                 "matched_keywords": hits, "linked_shas": [sha], "linked_prs": [],
-                "linked_issues": closing_refs(msg), "files": files,
+                "linked_issues": closing_refs(self.cfg, msg), "files": files,
                 "commit_messages": [msg], "commit_dates": [((c.get("commit") or {}).get("author") or {}).get("date")],
             })
             out.append(rec)
@@ -235,7 +233,7 @@ class RepoMiner:
         commits = self.mine_commits(linked)
         # attach commit messages/timestamps for linked SHAs (cached lookups)
         for r in items:
-            for sha in r["linked_shas"][:20]:
+            for sha in r["linked_shas"][: self.cfg["stage2"]["max_commit_messages_per_item"]]:
                 c = self.commit(sha)
                 if c:
                     r["commit_messages"].append(((c.get("commit") or {}).get("message")) or "")

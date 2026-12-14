@@ -16,37 +16,13 @@ import os
 import re
 from typing import Any, Callable
 
-from .common import Checkpoint, dir_for, get_logger, load_categories
+from . import schema
+from .common import Checkpoint, dir_for, fmt, get_logger, load_categories, rx
+from .common.config import read_template
 from .common.jsonl import append_jsonl, read_jsonl
 from .common.text import utcnow_iso, write_csv
 
 log = get_logger()
-
-BUG_FIELDS = [
-    "bug_id", "repo", "url", "issue_urls", "pr_urls", "linked_shas", "repo_commit_sha_at_mining", "title",
-    "created_at", "closed_at", "merged_at", "matched_keywords", "category", "sub_category", "confidence",
-    "justification", "other_reason", "classifier_model", "classifier_model_served", "prompt_sha256", "classified_at",
-]
-PROPOSED_FIELDS = ["bug_id", "url", "proposed_category", "proposed_sub_category", "description", "source"]
-
-SYSTEM_TEMPLATE = """You are an expert in Rust, Python and the PyO3 bindings library, helping with an empirical study of bugs at the Python-Rust boundary.
-
-Classify the bug described by the user into exactly ONE category (and, where the category defines sub-categories, ONE sub-category) from the scheme below. Use only the category and sub-category names given verbatim.
-
-CATEGORY SCHEME
-{scheme}
-
-If no category fits, use the category "{other}" and explain why in "other_reason". Never invent a category in "category" or "sub_category". If you think the scheme is missing a category, you may suggest it in "proposed_category" (this is only a suggestion and is kept separately).
-
-Respond with ONE JSON object and nothing else, with these keys:
-  "category": string (a scheme category name, or "{other}")
-  "sub_category": string or null (a sub-category of that category, else null)
-  "confidence": one of {levels}
-  "justification": 1-3 sentences that quote the specific text or code (in double quotes) that supports the label
-  "other_reason": string (required when category is "{other}", else "")
-  "proposed_category": null or {{"name": string, "sub_category": string or null, "description": string}}
-"""
-
 
 def render_scheme(categories: list[dict[str, Any]]) -> str:
     lines = []
@@ -59,9 +35,8 @@ def render_scheme(categories: list[dict[str, Any]]) -> str:
 
 def build_system_prompt(cfg: dict[str, Any], categories: list[dict[str, Any]]) -> str:
     s4 = cfg["stage4"]
-    return SYSTEM_TEMPLATE.format(
-        scheme=render_scheme(categories), other=s4["other_label"], levels=json.dumps(s4["confidence_levels"])
-    )
+    return fmt(read_template(s4["system_prompt_file"]), scheme=render_scheme(categories), other=s4["other_label"],
+               levels=json.dumps(s4["confidence_levels"]), max_sentences=s4["max_justification_sentences"])
 
 
 def build_user_prompt(cfg: dict[str, Any], bug: dict[str, Any]) -> str:
@@ -72,19 +47,17 @@ def build_user_prompt(cfg: dict[str, Any], bug: dict[str, Any]) -> str:
             break
         patch = (f.get("patch") or "")[:budget]
         budget -= len(patch)
-        diff_parts.append(f"--- {f['filename']} ({f['language']})\n{patch}")
-    return (
-        f"Repository: {bug['repo']}\nBug link: {bug['url']}\n"
-        f"Labels: {', '.join(bug.get('labels', [])) or '(none)'}\n\n"
-        f"REPORT TEXT\n{bug['text'][: s4['max_text_chars']]}\n\n"
-        f"FIX COMMIT MESSAGES\n{chr(10).join(bug.get('commit_messages', []))[:2000]}\n\n"
-        f"FIX DIFF (Rust files using PyO3 and bound Python files)\n{chr(10).join(diff_parts) or '(no diff)'}"
-    )
+        diff_parts.append(fmt(s4["diff_file_header"], filename=f["filename"], language=f["language"]) + "\n" + patch)
+    return fmt(
+        read_template(s4["user_prompt_file"]), repo=bug["repo"], url=bug["url"],
+        labels=", ".join(bug.get("labels", [])) or s4["empty_labels"], text=bug["text"][: s4["max_text_chars"]],
+        commit_messages="\n".join(bug.get("commit_messages", []))[: s4["max_commit_message_chars"]],
+        diff="\n".join(diff_parts) or s4["empty_diff"])
 
 
-def extract_json(text: str) -> dict[str, Any]:
+def extract_json(cfg: dict[str, Any], text: str) -> dict[str, Any]:
     text = text.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    fence = rx(cfg["stage4"]["json_fence_regex"], re.DOTALL).search(text)
     if fence:
         text = fence.group(1)
     else:
@@ -98,8 +71,8 @@ def extract_json(text: str) -> dict[str, Any]:
     return obj
 
 
-def _sentences(text: str) -> int:
-    return len([s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s])
+def _sentences(cfg: dict[str, Any], text: str) -> int:
+    return len([s for s in rx(cfg["stage4"]["sentence_split_regex"]).split(text.strip()) if s])
 
 
 def validate_classification(obj: dict[str, Any], categories: list[dict[str, Any]], cfg: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
@@ -125,18 +98,18 @@ def validate_classification(obj: dict[str, Any], categories: list[dict[str, Any]
     if cat == other:
         sub = None
         if not reason:
-            errors.append("other_reason required for unclassified/other")
+            errors.append(f"other_reason required for {other}")
     if conf not in s4["confidence_levels"]:
         errors.append(f"invalid confidence {conf!r}")
-    if not just or _sentences(just) > 3:
-        errors.append("justification must be 1-3 sentences")
+    if not just or _sentences(cfg, just) > s4["max_justification_sentences"]:
+        errors.append(f"justification must be 1-{s4['max_justification_sentences']} sentences")
     if errors:
         return None, errors
     return {"category": cat, "sub_category": sub, "confidence": conf, "justification": just,
             "other_reason": reason if cat == other else ""}, []
 
 
-def proposals_from(obj: dict[str, Any], bug: dict[str, Any], categories: list[dict[str, Any]], source: str) -> list[dict[str, Any]]:
+def proposals_from(cfg: dict[str, Any], obj: dict[str, Any], bug: dict[str, Any], categories: list[dict[str, Any]], source: str) -> list[dict[str, Any]]:
     """Collect category suggestions: explicit proposed_category plus any rejected invented names."""
     out = []
     known = {c["name"] for c in categories}
@@ -146,10 +119,10 @@ def proposals_from(obj: dict[str, Any], bug: dict[str, Any], categories: list[di
                     "proposed_sub_category": p.get("sub_category") or "", "description": p.get("description") or "",
                     "source": source})
     cat = str(obj.get("category", "")).strip()
-    if cat and cat not in known and cat.lower() != "unclassified/other":
+    if cat and cat not in known and cat.lower() != cfg["stage4"]["other_label"].lower():
         out.append({"bug_id": bug["bug_id"], "url": bug["url"], "proposed_category": cat,
-                    "proposed_sub_category": obj.get("sub_category") or "", "description": "model output outside the scheme (rejected)",
-                    "source": "rejected_label"})
+                    "proposed_sub_category": obj.get("sub_category") or "", "description": cfg["stage4"]["rejected_description"],
+                    "source": cfg["stage4"]["proposal_sources"]["rejected_label"]})
     return out
 
 
@@ -160,8 +133,8 @@ def make_openai_call(cfg: dict[str, Any]) -> LLMCall:
     from openai import OpenAI
 
     s4 = cfg["stage4"]
-    key = os.environ.get(s4["api_key_env"]) or "EMPTY"  # some OpenAI-compatible servers need no key
-    if key == "EMPTY":
+    key = os.environ.get(s4["api_key_env"]) or s4["empty_api_key"]  # some OpenAI-compatible servers need no key
+    if key == s4["empty_api_key"]:
         log.warning("%s is not set; using an empty API key (fine only for keyless local servers)", s4["api_key_env"])
     client = OpenAI(api_key=key, base_url=s4["base_url"])
 
@@ -182,22 +155,23 @@ def classify_one(cfg: dict[str, Any], categories: list[dict[str, Any]], system: 
     for attempt in range(s4["max_retries"]):
         raw, served = llm(messages)
         try:
-            obj = extract_json(raw)
+            obj = extract_json(cfg, raw)
         except (ValueError, json.JSONDecodeError) as exc:
             errors = [f"unparseable JSON: {exc}"]
             messages = messages[:2] + [{"role": "assistant", "content": raw},
-                                       {"role": "user", "content": "Your reply was not a valid JSON object. Reply again with only the JSON object."}]
+                                       {"role": "user", "content": s4["retry_messages"]["invalid_json"]}]
             continue
-        proposals = proposals_from(obj, bug, categories, "model_suggestion")
+        proposals = proposals_from(cfg, obj, bug, categories, s4["proposal_sources"]["model_suggestion"])
         norm, errors = validate_classification(obj, categories, cfg)
         if norm:
             break
         messages = messages[:2] + [{"role": "assistant", "content": raw},
-                                   {"role": "user", "content": "Invalid: " + "; ".join(errors) + ". Use only names from the scheme (or the unclassified/other label). Reply again with only the JSON object."}]
+                                   {"role": "user", "content": fmt(s4["retry_messages"]["invalid_label"], errors="; ".join(errors), other=s4["other_label"])}]
     if norm is None:
-        norm = {"category": s4["other_label"], "sub_category": None, "confidence": "low",
-                "justification": "Automatic fallback: the model produced no valid scheme-conformant label.",
-                "other_reason": "invalid model output after retries: " + "; ".join(errors)}
+        fb = s4["fallback"]
+        norm = {"category": s4["other_label"], "sub_category": None, "confidence": fb["confidence"],
+                "justification": fb["justification"],
+                "other_reason": fmt(fb["other_reason"], errors="; ".join(errors))}
     row = {"bug_id": bug["bug_id"], **norm, "classifier_model": s4["model"], "classifier_model_served": served,
            "classified_at": utcnow_iso(), "raw_response": raw}
     return row, proposals
@@ -220,22 +194,24 @@ def export(cfg: dict[str, Any], bugs: list[dict[str, Any]], classified: list[dic
                                       "classifier_model", "classifier_model_served", "classified_at")},
             "prompt_sha256": prompt_sha,
         })
-    write_csv(final / "bugs.csv", rows, BUG_FIELDS)
+    write_csv(final / "bugs.csv", rows, schema.BUG_FIELDS)
     seen, uniq = set(), []
     for p in proposals:
         k = (p["bug_id"], p["proposed_category"], p["proposed_sub_category"])
         if k not in seen:
             seen.add(k)
             uniq.append(p)
-    write_csv(final / "proposed_categories.csv", uniq, PROPOSED_FIELDS)
+    write_csv(final / "proposed_categories.csv", uniq, schema.PROPOSED_FIELDS)
 
 
 def run(cfg: dict[str, Any], resume: bool = True, llm: LLMCall | None = None) -> dict[str, int]:
     interim = dir_for(cfg, "interim")
     categories = load_categories(cfg)
     system = build_system_prompt(cfg, categories)
-    prompt_sha = hashlib.sha256(system.encode()).hexdigest()
-    (interim / "classifier_prompt.txt").write_text(system, encoding="utf-8")
+    user_template = read_template(cfg["stage4"]["user_prompt_file"])
+    full_prompt = f"{system}\n\n--- USER PROMPT TEMPLATE ---\n{user_template}"
+    prompt_sha = hashlib.sha256(full_prompt.encode()).hexdigest()
+    (interim / "classifier_prompt.txt").write_text(full_prompt, encoding="utf-8")
     bugs = read_jsonl(interim / "bugs_filtered.jsonl")
     out_path, prop_path = interim / "classified.jsonl", interim / "proposals.jsonl"
     ck = Checkpoint(interim / "stage4.checkpoint.json", resume=resume)

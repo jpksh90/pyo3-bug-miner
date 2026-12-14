@@ -1,3 +1,5 @@
+# All study parameters and every domain-specific pattern live here (see README "Configuration reference").
+# `pyo3-bug-miner doctor` validates this file, including that every regex compiles.
 researcher: jpksh90
 
 paths:
@@ -6,11 +8,20 @@ paths:
   final_dir: data/final
   categories_file: categories.yaml   # point to the confidential copy (e.g. categories.private.yaml) for real runs
 
+# Keyword matching used by stages 2 and 3. Keywords are matched case-insensitively (when case_insensitive is true);
+# a word-boundary guard is applied only on keyword edges that are word characters (see word_char_class).
+matching:
+  case_insensitive: true
+  word_char_class: "A-Za-z0-9_"      # characters (regex class body) that count as part of a word
+
 github:
   token_env: GITHUB_TOKEN            # name of the env var holding the token; the value is never logged
   api_url: https://api.github.com
   graphql_url: https://api.github.com/graphql
   user_agent: pyo3-bug-miner
+  accept_header: application/vnd.github+json
+  raw_accept_header: application/vnd.github.raw+json   # used to download file contents as text
+  api_version: "2022-11-28"          # X-GitHub-Api-Version header
   max_retries: 6
   backoff_base_seconds: 2
   backoff_max_seconds: 900
@@ -18,12 +29,33 @@ github:
   timeout_seconds: 60
   per_page: 100
   graphql_batch_size: 25
+  search_result_cap: 1000            # GitHub search returns at most this many results per query
+  negative_cache_statuses: [404, 409, 410, 422, 451]   # deterministic client errors that are cached, not raised
+  rate_limit_statuses: [403, 429]    # statuses that may signal a rate limit
+  retry_after_header: Retry-After
+  secondary_limit_markers: ["secondary rate limit", "abuse"]   # response-body markers of the secondary limit
+  endpoints:                         # REST paths relative to api_url; {placeholders} are filled by the code
+    rate_limit: rate_limit
+    git_tree: "repos/{repo}/git/trees/{sha}"
+    contents: "repos/{repo}/contents/{path}"
+    issues: "repos/{repo}/issues"
+    issue_timeline: "repos/{repo}/issues/{number}/timeline"
+    pull: "repos/{repo}/pulls/{number}"
+    pull_files: "repos/{repo}/pulls/{number}/files"
+    pull_commits: "repos/{repo}/pulls/{number}/commits"
+    commits: "repos/{repo}/commits"
+    commit: "repos/{repo}/commits/{sha}"
+    search_code: search/code
+    search_repositories: search/repositories
 
 crates_io:
   api_url: https://crates.io/api/v1
   crate: pyo3
   min_interval_seconds: 1.0          # crates.io crawler policy: at most 1 request/second
   per_page: 100
+  endpoints:
+    reverse_dependencies: "crates/{crate}/reverse_dependencies"
+    crate: "crates/{crate}"
 
 stage1:
   min_stars: 10
@@ -33,12 +65,49 @@ stage1:
   require_rust: true
   require_python: true
   dependency_crate: pyo3
+  max_repos: null                    # null = all qualifying repositories
+  repo_url_template: "https://github.com/{repo}"   # URL recorded for repository-level exclusions
+  python_extensions: [".py", ".pyi"]
+  rust_extensions: [".rs"]
+  # GraphQL selection used to fetch repository metadata (batched, aliased per repository).
+  graphql_repo_fields: |
+    nameWithOwner url stargazerCount isFork isArchived isPrivate
+    defaultBranchRef { name target { ... on Commit { oid committedDate } } }
+    languages(first: 30) { edges { size node { name } } }
+  # How Cargo.toml manifests are found and parsed.
+  cargo:
+    manifest_filename: Cargo.toml
+    dependency_sections: [dependencies, dev-dependencies, build-dependencies]
+    workspace_table: workspace          # [workspace.<section>] holds workspace-level dependency declarations
+    workspace_dependency_section: dependencies
+    target_table: target                # [target.<cfg>.<section>] platform-specific dependencies
+    version_labels:                     # recorded in place of a version string
+      workspace: workspace              # `pyo3 = { workspace = true }`
+      unspecified: unspecified          # table without version, git or workspace
+  # Reasons recorded in repos_excluded.jsonl / exclusions.csv. {placeholders} are filled in by the code.
+  exclusion_reasons:
+    not_found: "repository not found or inaccessible"
+    private: "private repository"
+    fork: "fork"
+    archived: "archived"
+    min_stars: "fewer than {min_stars} stars"
+    no_commits: "no commits on default branch"
+    stale: "last commit {last} not after {cutoff}"
+    tree_unreadable: "could not read repository tree"
+    no_rust: "no Rust source files"
+    no_python: "no Python source files"
+    no_dependency: "no {manifest} declares a {crate} dependency"
+    api_error: "API error while inspecting repository: {status}"
   # Discovery sources are individually toggled. crates.io only knows published crates; the GitHub-native
   # sources also find unpublished repositories. Every candidate is verified against its real Cargo.toml files.
   discovery:
+    github_url_regex: 'github\.com[/:]([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)(?:\.git)?(?:[/#?].*)?$'   # groups: owner, name
+    full_name_regex: '^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$'
+    github_host_marker: github.com      # extra_repos lines containing this are parsed as URLs
+    comment_prefix: "#"                 # extra_repos comment marker
     crates_io:
       enabled: true
-    code_search:                     # GitHub code search; capped at 1000 results per query, so also sharded by file size
+    code_search:                     # GitHub code search; capped per query, so also sharded by file size
       enabled: true
       cargo_queries:
         - "pyo3 filename:Cargo.toml"
@@ -51,8 +120,9 @@ stage1:
         - "setuptools-rust filename:pyproject.toml"
         - "setuptools-rust filename:setup.py"
       size_buckets: ["<400", "400..800", "800..1600", "1600..3200", ">3200"]   # [] = no size sharding
+      size_qualifier: "size:{bucket}"
       max_pages: 10
-    repo_search:                     # repository search; sharded by star range, then creation date, to pass the 1000 cap
+    repo_search:                     # repository search; sharded by star range, then creation date, to pass the cap
       enabled: true
       queries:
         - "topic:pyo3"
@@ -62,13 +132,17 @@ stage1:
         - "language:Rust topic:python"
       max_stars: 1000000
       created_from: "2008-01-01"
-    extra_repos:                     # optional file with one owner/name (or GitHub URL) per line; '#' comments
+      sort: stars
+      qualifiers:                    # appended to every query
+        pushed_after: "pushed:>{date}"
+        no_forks: "fork:false"
+        no_archived: "archived:false"
+        stars_range: "stars:{lo}..{hi}"
+        created_range: "created:{lo}..{hi}"
+    extra_repos:                     # optional file with one owner/name (or GitHub URL) per line
       enabled: false
       file: extra_repos.txt
     check_published: true            # record whether each repo's crate(s) are on crates.io (cached lookups)
-  max_repos: null                    # null = all qualifying repositories
-  python_extensions: [".py", ".pyi"]
-  rust_extensions: [".rs"]
 
 stage2:
   keywords:
@@ -92,14 +166,14 @@ stage2:
     - send
     - sync
     - threading
-  # keywords that are ordinary English words are matched with word boundaries, case-insensitively
   match_fields: [title, body, labels]
   max_items_per_repo: null
   commit_scan_max_pages: null        # null = scan the whole default-branch history for keyword commits
-  skip_not_planned_issues: true
   max_diff_chars_per_file: 20000
   max_files_per_candidate: 40
-  pyo3_file_markers:                 # a Rust file "uses PyO3" if it contains any of these
+  max_commit_messages_per_item: 20   # linked commits whose message/date are attached to an issue or PR
+  skip_merge_commits: true           # ignore merge commits when scanning history
+  pyo3_file_markers:                 # a Rust file "uses PyO3" if its patch contains any of these (substring match)
     - "pyo3"
     - "#[pyclass"
     - "#[pyfunction"
@@ -108,10 +182,23 @@ stage2:
     - "Python<"
     - "Bound<"
     - "PyResult"
-  commit_message_keywords_use_same_list: true
+  # Issue/PR listing parameters (state=closed means closed issues and merged-or-closed PRs; unmerged PRs are dropped).
+  issue_query_params: {state: closed, sort: created, direction: asc}
+  skip_state_reasons: [not_planned]  # closed issues with these state_reason values are skipped ([] = keep all)
+  # Closing-keyword references ("fixes #12", "closes owner/repo#12"); group 1 must capture the issue number.
+  closing_keyword_regex: '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[\w.\-]+/[\w.\-]+)?#(\d+)'
+  # Issue timeline events from which fix commits / fixing PRs are taken.
+  timeline:
+    commit_events: [closed, referenced]
+    crossref_event: cross-referenced
 
 stage3:
-  binding_rust_markers:              # patch content that indicates binding code was touched
+  dedupe_priority: [pr, issue, commit]   # earlier kinds become the primary record of a merged bug
+  text_header_format: "[{kind} {ref}] {title}"   # header line preceding each member's text in the merged bug text
+  short_id_length: 8                 # length of the commit-SHA prefix used as {ref} for commits
+  diff_changed_prefixes: ["+", "-"]  # first characters of diff lines that count as changed lines
+  diff_header_prefixes: ["+++", "---"]   # diff file-header lines that are not changes
+  binding_rust_markers:              # changed Rust lines containing any of these indicate binding code (substring match)
     - "#[pyclass"
     - "#[pyfunction"
     - "#[pymethods"
@@ -156,23 +243,53 @@ stage3:
     - threading
     - allow_threads
   min_boundary_hits: 1
+  # Reasons written to exclusions.csv.
+  exclusion_reasons:
+    no_diff: "no fix diff touching PyO3 Rust files or bound Python files"
+    no_rust: "fix does not change Rust code that uses PyO3"
+    no_binding: "fix does not modify binding code (no PyO3 macros/types or FFI-facing constructs in changed lines)"
+    no_boundary: "no evidence that the bug involves the Python-Rust boundary"
+    duplicate: "duplicate report of the same fix; merged into {primary}"
 
 stage4:
   backend: openai
   model: gpt-4o
   base_url: https://api.openai.com/v1
   api_key_env: OPENAI_API_KEY
+  empty_api_key: EMPTY               # placeholder sent when the env var is unset (keyless OpenAI-compatible servers)
   temperature: 0
   batch_size: 20
   max_retries: 3
   max_text_chars: 6000
   max_diff_chars: 12000
+  max_commit_message_chars: 2000
   model_version: null                # optional free-text version note recorded in provenance
   confidence_levels: [low, medium, high]
   other_label: unclassified/other
+  max_justification_sentences: 3
+  system_prompt_file: prompts/classify_system.md   # placeholders: {scheme} {other} {levels} {max_sentences}
+  user_prompt_file: prompts/classify_user.md       # placeholders: {repo} {url} {labels} {text} {commit_messages} {diff}
+  diff_file_header: "--- {filename} ({language})"
+  empty_labels: "(none)"
+  empty_diff: "(no diff)"
+  json_fence_regex: '```(?:json)?\s*(\{.*?\})\s*```'
+  sentence_split_regex: '(?<=[.!?])\s+'
+  retry_messages:
+    invalid_json: "Your reply was not a valid JSON object. Reply again with only the JSON object."
+    invalid_label: "Invalid: {errors}. Use only names from the scheme (or the {other} label). Reply again with only the JSON object."
+  fallback:                          # used when the model never produces a valid label
+    confidence: low
+    justification: "Automatic fallback: the model produced no valid scheme-conformant label."
+    other_reason: "invalid model output after retries: {errors}"
+  proposal_sources:
+    model_suggestion: model_suggestion
+    rejected_label: rejected_label
+  rejected_description: "model output outside the scheme (rejected)"
 
 stage5:
   sample_fraction: 0.20
   min_sample_size: 100
   seed: 42
   stratify_by: category
+  labellers: [labeller1, labeller2]  # column prefixes for the human labellers in validation_sample.csv
+  agent_prefix: agent

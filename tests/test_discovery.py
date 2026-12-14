@@ -35,7 +35,7 @@ def make_cfg(cfg, **disc):
 
 
 def test_repo_search_shards_past_cap(cfg, monkeypatch):
-    monkeypatch.setattr(discovery, "SEARCH_CAP", 5)
+    cfg["github"]["search_result_cap"] = 5
     repos = [(f"o/r{i}", 10 + i % 40, f"2020-01-{1 + i % 28:02d}") for i in range(60)]
     cfg["stage1"]["discovery"]["repo_search"]["queries"] = ["topic:pyo3"]
     cfg["stage1"]["discovery"]["repo_search"]["max_stars"] = 100
@@ -61,7 +61,7 @@ def test_merge_dedupes_case_insensitively_and_keeps_all_sources():
 def test_extra_repos_file(tmp_path, cfg):
     f = tmp_path / "extra.txt"
     f.write_text("# c\nalice/lib\nhttps://github.com/bob/x.git  # inline\n\nnot a repo\n")
-    assert discovery.read_extra_repos(f) == ["alice/lib", "bob/x"]
+    assert discovery.read_extra_repos(cfg, f) == ["alice/lib", "bob/x"]
     make_cfg(cfg, extra_repos={"enabled": True, "file": str(f)})
     assert set(discovery.discover_extra_repos(cfg)) == {"alice/lib", "bob/x"}
 
@@ -118,10 +118,10 @@ def test_published_detection(cfg):
     assert rec["published_on_crates_io"] is True and crates.calls == []
 
 
-def test_manifest_forms_are_detected():
+def test_manifest_forms_are_detected(cfg):
     t = '[dependencies.pyo3]\nversion = "0.22"\n[target.\'cfg(unix)\'.dependencies]\npyo3 = { git = "https://x/y" }\n'
-    assert stage1_repos.parse_cargo_pyo3(t, "pyo3") == ["0.22", "https://x/y"]
-    assert stage1_repos.parse_cargo_pyo3('[workspace.dependencies]\npyo3 = { git = "g" }', "pyo3") == ["g"]
+    assert stage1_repos.parse_cargo_pyo3(cfg, t, "pyo3") == ["0.22", "https://x/y"]
+    assert stage1_repos.parse_cargo_pyo3(cfg, '[workspace.dependencies]\npyo3 = { git = "g" }', "pyo3") == ["g"]
     assert stage1_repos.parse_cargo_package('[package]\nname = "n"') == "n"
 
 

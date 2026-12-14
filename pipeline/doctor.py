@@ -15,7 +15,8 @@ from urllib.parse import urlparse
 
 import yaml
 
-from .common.config import REQUIRED_SECTIONS, ConfigError, load_categories, load_config
+from .common.config import (REQUIRED_SECTIONS, ConfigError, fmt, load_categories, load_config, read_template, rx,
+                            validate_config)
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 DEPENDENCIES = ["requests", "yaml", "openai"]
@@ -90,10 +91,30 @@ def check_config(cfg: dict[str, Any]) -> list[Result]:
     return out
 
 
+def check_patterns(cfg: dict[str, Any]) -> list[Result]:
+    """Every domain pattern/template key is present, well-typed, and every regex compiles; prompt files render."""
+    errors = validate_config(cfg)
+    if errors:
+        return [(FAIL, "config keys", e) for e in errors]
+    out: list[Result] = [(PASS, "config keys", "all required keys present; all regexes compile")]
+    s4 = cfg["stage4"]
+    dummy_system = dict(scheme="", other="", levels="", max_sentences=0)
+    dummy_user = dict(repo="", url="", labels="", text="", commit_messages="", diff="")
+    for key, dummy in (("system_prompt_file", dummy_system), ("user_prompt_file", dummy_user)):
+        path = Path(s4[key])
+        try:
+            fmt(read_template(path), **dummy)
+            out.append((PASS, f"stage4.{key}", f"{path} renders"))
+        except ConfigError as e:
+            out.append((FAIL, f"stage4.{key}", str(e)))
+    return out
+
+
 def check_discovery(cfg: dict[str, Any]) -> list[Result]:
     from .discovery import enabled, read_extra_repos
 
-    names = ["crates_io", "code_search", "repo_search", "extra_repos"]
+    names = list(cfg["stage1"]["discovery"].keys() & {"crates_io", "code_search", "repo_search", "extra_repos"})
+    names.sort()
     on = [n for n in names if enabled(cfg, n)]
     if not on:
         return [(FAIL, "stage1 discovery", "no discovery source enabled in stage1.discovery")]
@@ -105,7 +126,7 @@ def check_discovery(cfg: dict[str, Any]) -> list[Result]:
         if not f.is_file():
             out.append((FAIL, "extra_repos file", f"{f} not found"))
         else:
-            out.append((PASS, "extra_repos file", f"{f}: {len(read_extra_repos(f))} repositories"))
+            out.append((PASS, "extra_repos file", f"{f}: {len(read_extra_repos(cfg, f))} repositories"))
     return out
 
 
@@ -119,9 +140,9 @@ def check_github(cfg: dict[str, Any], offline: bool, env: dict[str, str], sessio
     if offline:
         return out + [(WARN, "github /rate_limit", "skipped (--offline)")]
     try:
-        r = session.get(g["api_url"].rstrip("/") + "/rate_limit", timeout=g.get("timeout_seconds", 60),
-                        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
-                                 "User-Agent": g.get("user_agent", "pyo3-bug-miner")})
+        r = session.get(g["api_url"].rstrip("/") + "/" + g["endpoints"]["rate_limit"], timeout=g["timeout_seconds"],
+                        headers={"Authorization": f"Bearer {token}", "Accept": g["accept_header"],
+                                 "User-Agent": g["user_agent"]})
         if r.status_code == 200:
             core = r.json().get("resources", {}).get("core", {})
             out.append((PASS, "github /rate_limit", f"authenticated; core {core.get('remaining')}/{core.get('limit')} remaining"))
@@ -238,7 +259,7 @@ def run_checks(cfg: dict[str, Any], offline: bool = False, env: dict[str, str] |
 
         session = requests.Session()
     root = root or Path(__file__).resolve().parent.parent
-    return (check_python() + check_dependencies() + check_config(cfg) + check_discovery(cfg) + check_github(cfg, offline, env, session)
+    return (check_python() + check_dependencies() + check_config(cfg) + check_patterns(cfg) + check_discovery(cfg) + check_github(cfg, offline, env, session)
             + check_llm(cfg, offline, env, session) + check_categories(cfg) + check_dirs(cfg)
             + check_git(root) + check_state(cfg))
 

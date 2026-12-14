@@ -126,8 +126,8 @@ def test_jsonl_ignores_truncated_line(tmp_path):
     assert read_jsonl(p) == [{"a": 1}]
 
 
-def test_keyword_matching_boundaries():
-    m = KeywordMatcher(["send", "Python<'py>", "Py<T>", "GIL", "unsafe"])
+def test_keyword_matching_boundaries(cfg):
+    m = KeywordMatcher.from_cfg(cfg, ["send", "Python<'py>", "Py<T>", "GIL", "unsafe"])
     assert m.matches("It must be Send") == ["send"]
     assert m.matches("sender and resend") == []
     assert m.matches("fn f(py: Python<'py>)") == ["Python<'py>"]

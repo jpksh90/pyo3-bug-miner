@@ -6,13 +6,13 @@ from pipeline.common import load_categories
 
 
 # ---- stage 1
-def test_repo_from_url():
-    assert stage1_repos.repo_from_url("https://github.com/a/b.git") == "a/b"
-    assert stage1_repos.repo_from_url("https://github.com/a/b/tree/main/crate") == "a/b"
-    assert stage1_repos.repo_from_url("https://gitlab.com/a/b") is None
+def test_repo_from_url(cfg):
+    assert stage1_repos.repo_from_url(cfg, "https://github.com/a/b.git") == "a/b"
+    assert stage1_repos.repo_from_url(cfg, "https://github.com/a/b/tree/main/crate") == "a/b"
+    assert stage1_repos.repo_from_url(cfg, "https://gitlab.com/a/b") is None
 
 
-def test_parse_cargo_pyo3_variants():
+def test_parse_cargo_pyo3_variants(cfg):
     toml = """
 [dependencies]
 pyo3 = { version = "0.22", features = ["abi3"] }
@@ -21,9 +21,9 @@ pyo3 = "0.21"
 [workspace.dependencies]
 pyo3 = { workspace = true }
 """
-    assert stage1_repos.parse_cargo_pyo3(toml, "pyo3") == ["0.22", "0.21", "workspace"]
-    assert stage1_repos.parse_cargo_pyo3("[dependencies]\npyo3-ffi='1'", "pyo3") == []
-    assert stage1_repos.parse_cargo_pyo3("not toml [[", "pyo3") == []
+    assert stage1_repos.parse_cargo_pyo3(cfg, toml, "pyo3") == ["0.22", "0.21", "workspace"]
+    assert stage1_repos.parse_cargo_pyo3(cfg, "[dependencies]\npyo3-ffi='1'", "pyo3") == []
+    assert stage1_repos.parse_cargo_pyo3(cfg, "not toml [[", "pyo3") == []
 
 
 @pytest.mark.parametrize("patch,reason", [
@@ -51,13 +51,13 @@ def cand(id_, kind, **kw):
     return base
 
 
-def test_dedupe_by_reference_and_shared_sha():
+def test_dedupe_by_reference_and_shared_sha(cfg):
     cs = [cand("a/b#issue-1", "issue", linked_prs=[2]), cand("a/b#pr-2", "pr"),
           cand("a/b#commit-x", "commit", linked_shas=["x"]), cand("a/b#pr-3", "pr", linked_shas=["x"]),
           cand("a/b#issue-9", "issue")]
     groups = stage3_filter.group_candidates(cs)
     assert sorted(len(g) for g in groups) == [1, 2, 2]
-    merged = stage3_filter.merge_group([c for g in groups for c in g if c["id"] == "a/b#issue-1" or c["id"] == "a/b#pr-2"])
+    merged = stage3_filter.merge_group(cfg, [c for g in groups for c in g if c["id"] == "a/b#issue-1" or c["id"] == "a/b#pr-2"])
     assert merged["bug_id"] == "a/b#pr-2"  # PR is the primary record
 
 
@@ -103,10 +103,10 @@ def test_validation_accepts_scheme_and_rejects_invented(cfg):
     assert stage4_classify.validate_classification({**GOOD, "category": "category_c", "sub_category": None}, cats, cfg)[0]
 
 
-def test_extract_json_from_fenced_text():
-    assert stage4_classify.extract_json('Sure:\n```json\n{"a": 1}\n```') == {"a": 1}
+def test_extract_json_from_fenced_text(cfg):
+    assert stage4_classify.extract_json(cfg, 'Sure:\n```json\n{"a": 1}\n```') == {"a": 1}
     with pytest.raises(ValueError):
-        stage4_classify.extract_json("no json")
+        stage4_classify.extract_json(cfg, "no json")
 
 
 def test_classify_retries_then_falls_back_and_records_proposal(cfg):

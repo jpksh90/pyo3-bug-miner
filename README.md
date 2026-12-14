@@ -56,7 +56,7 @@ uv run pytest                                                  # tests (offline)
 | `doctor [--offline]` | Pre-flight checks |
 | `repos` / `mine` / `filter` / `classify` / `validate` | Stages 1 / 2 / 3 / 4 / 5 |
 | `provenance` | Write `data/final/provenance.json` |
-| `agreement` | Kappa and confusion matrices (options: `--sample --key --level --out`) |
+| `agreement` | Kappa and confusion matrices (options: `--config --sample --key --level --out`; labeller names from config) |
 | `run [--stages …]` | Selected stages in order (default all), then provenance |
 
 Paths in the config (`data/`, `categories.yaml`) are relative to the working directory, so run it from the repository root.
@@ -67,11 +67,28 @@ Paths in the config (`data/`, `categories.yaml`) are relative to the working dir
 * **Reproduce.** `data/final/provenance.json` records the pipeline's git commit (and whether the tree was dirty), the full config, every repo's commit SHA at mining time, the classifier model (requested and served), the exact prompt and its hash, the sampling seed, and counts at every stage. Re-running with the same config, the same pipeline commit and the raw cache reproduces the data; the live GitHub state and LLM outputs may drift, which is why SHAs, raw cache and model names are recorded.
 * **LLM backend.** Any OpenAI-compatible server: set `stage4.model`, `stage4.base_url` and `stage4.api_key_env` (defaults: `gpt-4o`, `https://api.openai.com/v1`, `OPENAI_API_KEY`). Temperature defaults to 0.
 
+## Configuration reference
+
+No domain pattern, list, endpoint, reason code or prompt text lives in code. Everything below is read from `config.yaml` and validated at load time (`ConfigError` lists every missing/mistyped key and every regex that does not compile); `pyo3-bug-miner doctor` re-checks all of it, including that the prompt files render. Regexes are compiled once and cached. Only structural constants (column order, record kinds, source labels, required reason codes) live in `pipeline/schema.py`.
+
+| Section | What it controls |
+|---|---|
+| `matching` | `case_insensitive`, `word_char_class`: how every keyword/marker is matched (word-boundary semantics) |
+| `github` | `accept_header`, `api_version`, `endpoints.*` (all REST paths), `search_result_cap`, `rate_limit_statuses`, `negative_cache_statuses`, `retry_after_header`, `secondary_limit_markers`, timeouts/retries |
+| `crates_io` | `endpoints.*`, request interval |
+| `stage1` | `repo_url_template`, `graphql_repo_fields`, `cargo.*` (manifest name, dependency sections, workspace/target tables), `exclusion_reasons.*`, `discovery.*` (URL/name regexes, search queries, qualifiers, sort, sharding) |
+| `stage2` | `keywords`, `issue_query_params`, `skip_state_reasons`, `closing_keyword_regex` (one capture group = issue number), `timeline.*` event names, `pyo3_file_markers`, `max_commit_messages_per_item`, `skip_merge_commits` |
+| `stage3` | `binding_rust_markers`, `boundary_keywords_in_text_or_diff`, `dedupe_priority`, `text_header_format`, `diff_changed_prefixes`, `diff_header_prefixes`, `exclusion_reasons.*` (the text written to `exclusions.csv`) |
+| `stage4` | `system_prompt_file` / `user_prompt_file` (templates in `prompts/`, placeholders documented there), `other_label`, `confidence_levels`, `max_justification_sentences`, `json_fence_regex`, `sentence_split_regex`, retry messages, fallback record, proposal sources |
+| `stage5` | `labellers`, `agent_prefix`, sample size/fraction/seed, `stratify_by` |
+
+Changing the prompt files changes the recorded prompt hash in `provenance.json`.
+
 ## Outputs (`data/final/`)
 
 * `bugs.csv` – one row per bug: links (issue/PR/commits), mined repo SHA, timestamps, category, sub-category, confidence, justification, model, prompt hash.
 * `exclusions.csv` – every exclusion (repository, duplicate merge, filter) with its reason.
-* `validation_sample.csv` – sample for human labelling; agent label hidden; empty `labeller1_*` / `labeller2_*` columns. The agent labels are in `data/interim/validation_key.csv`.
+* `validation_sample.csv` – sample for human labelling; agent label hidden; empty `<labeller>_*` columns (names from `stage5.labellers`, default `labeller1`, `labeller2`). The agent labels are in `data/interim/validation_key.csv`.
 * `proposed_categories.csv` – categories suggested by the model, kept separate from the scheme.
 * `provenance.json`.
 
