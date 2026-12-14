@@ -8,7 +8,8 @@ Researcher: **jpksh90**. Every study parameter (thresholds, keywords, model, see
 
 | Path | Purpose |
 |---|---|
-| `run.py` | Orchestrator (`--config`, `--stages`, `--resume`) |
+| `pipeline/cli.py` | The `pyo3-bug-miner` command and its subcommands |
+| `run.py` | Compatibility wrapper: `python run.py --config config.yaml` = `pyo3-bug-miner run` |
 | `config.yaml` | All parameters |
 | `categories.yaml` | **Placeholder** category scheme. The real scheme is confidential: keep it in `categories.private.yaml` (gitignored) and set `paths.categories_file` |
 | `pipeline/stage1_repos.py` … `stage5_validate.py` | One script per stage, each reads the previous stage's output |
@@ -31,8 +32,8 @@ export OPENAI_API_KEY=...      # or the env var named in stage4.api_key_env
 ## Check your setup (`doctor`)
 
 ```bash
-uv run pyo3-doctor --config config.yaml            # also: uv run python run.py doctor
-uv run pyo3-doctor --config config.yaml --offline  # skip the network checks
+uv run pyo3-bug-miner doctor --config config.yaml            # also: uv run python run.py doctor
+uv run pyo3-bug-miner doctor --config config.yaml --offline  # skip the network checks
 ```
 
 Prints a PASS/WARN/FAIL checklist and exits non-zero on any FAIL. It checks the Python version, dependencies, config validity (`min_stars`, date format, sample fraction, seed, URLs), the GitHub token and LLM key env vars (set/unset only; values are never printed), an optional authenticated `GET /rate_limit` and `GET <base_url>/models` ping, the categories file (a placeholder scheme is a warning), that `data/` directories are writable, that git can resolve the pipeline commit, and any pending checkpoints to resume.
@@ -40,14 +41,24 @@ Prints a PASS/WARN/FAIL checklist and exits non-zero on any FAIL. It checks the 
 ## Run, resume, reproduce
 
 ```bash
-uv run pyo3-miner --config config.yaml                     # all stages from scratch (same as: uv run python run.py ...)
-uv run pyo3-miner --config config.yaml --stages 3,4,5      # re-run selected stages (also: 3-5)
-uv run pyo3-miner --config config.yaml --resume            # continue after an interruption
-uv run pyo3-stage4 --config config.yaml --resume           # a single stage on its own
-uv run pytest                                              # tests (offline)
+uv run pyo3-bug-miner run --config config.yaml                 # all stages from scratch (same as: uv run python run.py --config config.yaml)
+uv run pyo3-bug-miner run --config config.yaml --stages 3,4,5  # re-run selected stages (also: 3-5)
+uv run pyo3-bug-miner run --config config.yaml --resume        # continue after an interruption
+uv run pyo3-bug-miner classify --config config.yaml --resume   # a single stage on its own
+uv run pytest                                                  # tests (offline)
 ```
 
-Console commands (installed by `uv sync`): `pyo3-miner` (orchestrator), `pyo3-stage1` … `pyo3-stage5`, `pyo3-provenance`, `pyo3-doctor`, `pyo3-agreement`. Paths in the config (`data/`, `categories.yaml`) are relative to the working directory, so run them from the repository root.
+`pyo3-bug-miner` is the only console command (installed by `uv sync`). Every subcommand takes `--config` (default `config.yaml`); stage subcommands and `run` also take `--resume`:
+
+| Subcommand | Does |
+|---|---|
+| `doctor [--offline]` | Pre-flight checks |
+| `repos` / `mine` / `filter` / `classify` / `validate` | Stages 1 / 2 / 3 / 4 / 5 |
+| `provenance` | Write `data/final/provenance.json` |
+| `agreement` | Kappa and confusion matrices (options: `--sample --key --level --out`) |
+| `run [--stages …]` | Selected stages in order (default all), then provenance |
+
+Paths in the config (`data/`, `categories.yaml`) are relative to the working directory, so run it from the repository root.
 
 * **Resumable.** Stage 1 and 2 checkpoint after every repository; stage 4 after every classification batch (`data/interim/stage*.checkpoint.json`). Re-run the same command with `--resume` (e.g. after a UCloud restart). Without `--resume`, a stage resets its own checkpoint and outputs.
 * **Cached.** Every raw GitHub / crates.io response is stored under `data/raw/` keyed by URL + parameters, so reruns and restarts do not spend API quota. Delete `data/raw/` to refetch. Rate limits are handled (primary: pause until reset; secondary/`Retry-After`/5xx: exponential backoff).
@@ -66,7 +77,7 @@ Console commands (installed by `uv sync`): `pyo3-miner` (orchestrator), `pyo3-st
 After both humans have filled `validation_sample.csv`:
 
 ```bash
-uv run pyo3-agreement --sample data/final/validation_sample.csv --key data/interim/validation_key.csv [--level sub_category]
+uv run pyo3-bug-miner agreement --sample data/final/validation_sample.csv --key data/interim/validation_key.csv [--level sub_category]
 ```
 
 reports Cohen's κ for labeller 1 vs 2 and each labeller vs the agent, with a confusion matrix and one-vs-rest per-category counts for each pair (`data/final/agreement.json`).

@@ -1,0 +1,114 @@
+"""Single entry point: `pyo3-bug-miner <subcommand> [--config config.yaml]`."""
+from __future__ import annotations
+
+import argparse
+import sys
+from datetime import datetime, timezone
+from typing import Any
+
+STAGE_COMMANDS = {  # subcommand -> (stage id, module, help)
+    "repos": ("1", "stage1_repos", "stage 1: find qualifying PyO3 repositories"),
+    "mine": ("2", "stage2_mine", "stage 2: mine candidate issues/PRs/commits"),
+    "filter": ("3", "stage3_filter", "stage 3: dedupe and filter candidates"),
+    "classify": ("4", "stage4_classify", "stage 4: LLM classification"),
+    "validate": ("5", "stage5_validate", "stage 5: validation sample"),
+}
+STAGE_IDS = ["1", "2", "3", "4", "5"]
+COMMANDS = ["doctor", *STAGE_COMMANDS, "provenance", "agreement", "run"]
+
+
+def parse_stages(spec: str) -> list[str]:
+    if spec.strip().lower() == "all":
+        return list(STAGE_IDS)
+    out: list[str] = []
+    for tok in spec.split(","):
+        tok = tok.strip()
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            out += [str(i) for i in range(int(a), int(b) + 1)]
+        elif tok:
+            out.append(tok)
+    bad = [s for s in out if s not in STAGE_IDS]
+    if bad:
+        raise SystemExit(f"unknown stage(s): {bad}; valid: 1-5 or all")
+    return sorted(set(out), key=int)
+
+
+def _stage_fn(stage_id: str):
+    import importlib
+
+    for cmd, (sid, module, _) in STAGE_COMMANDS.items():
+        if sid == stage_id:
+            return module, importlib.import_module(f"pipeline.{module}").run
+    raise KeyError(stage_id)
+
+
+def run_all(cfg: dict[str, Any], stages: list[str], resume: bool) -> int:
+    from . import provenance
+    from .common import get_logger
+
+    log = get_logger()
+    started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    log.info("researcher=%s stages=%s resume=%s", cfg["researcher"], stages, resume)
+    log.info("sampling seed=%s", cfg["stage5"]["seed"])
+    for s in stages:
+        name, fn = _stage_fn(s)
+        log.info("=== %s ===", name)
+        log.info("%s counts: %s", name, fn(cfg, resume=resume))
+    path = provenance.write(cfg, {"started_at": started, "stages_run": stages, "resumed": resume})
+    log.info("provenance written to %s", path)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="pyo3-bug-miner", description="PyO3 Python-Rust boundary bug mining pipeline")
+    sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def add(name: str, help_: str, resume: bool = True) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=help_, description=help_)
+        p.add_argument("--config", default="config.yaml")
+        if resume:
+            p.add_argument("--resume", action="store_true", help="continue from checkpoints instead of starting over")
+        return p
+
+    d = add("doctor", "check environment and configuration (no expensive calls)", resume=False)
+    d.add_argument("--offline", action="store_true", help="skip network checks")
+    for name, (_, _, h) in STAGE_COMMANDS.items():
+        add(name, h)
+    add("provenance", "write data/final/provenance.json")
+    r = add("run", "run stages in order (default: all) and write provenance")
+    r.add_argument("--stages", default="all", help="e.g. all | 1,2 | 3-5")
+    sub.add_parser("agreement", help="Cohen's kappa and confusion matrices for validation labels "
+                   "(options as in agreement.py --help)")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "agreement":  # its options are defined by agreement.py itself
+        import agreement
+
+        return agreement.main(argv[1:])
+    args = build_parser().parse_args(argv)
+    cmd = args.command
+    if cmd == "doctor":
+        from . import doctor
+
+        return doctor.main(["--config", args.config] + (["--offline"] if args.offline else []))
+    from .common import load_config
+
+    cfg = load_config(args.config)
+    if cmd == "run":
+        return run_all(cfg, parse_stages(args.stages), args.resume)
+    if cmd == "provenance":
+        from . import provenance
+
+        provenance.run(cfg, resume=args.resume)
+        return 0
+    _, fn = _stage_fn(STAGE_COMMANDS[cmd][0])
+    fn(cfg, resume=args.resume)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -94,5 +94,5 @@ def test_cli_exit_code_and_run_py_alias(tmp_path):
     env = {"PATH": "/usr/bin:/bin"}
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     assert r.returncode == 1 and "[FAIL] github token" in r.stdout
-    r2 = subprocess.run([sys.executable, "run.py", "--stages", "doctor", "--offline"], capture_output=True, text=True, env=env)
-    assert r2.returncode == 1
+    r2 = subprocess.run([sys.executable, "-m", "pipeline.cli", "doctor", "--offline"], capture_output=True, text=True, env=env)
+    assert r2.returncode == 1 and "[FAIL] github token" in r2.stdout
