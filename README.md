@@ -31,12 +31,14 @@ export OPENAI_API_KEY=...      # or the env var named in stage4.api_key_env
 ## Run, resume, reproduce
 
 ```bash
-uv run python run.py --config config.yaml                  # all stages from scratch
-uv run python run.py --config config.yaml --stages 3,4,5   # re-run selected stages (also: 3-5)
-uv run python run.py --config config.yaml --resume         # continue after an interruption
-uv run python -m pipeline.stage4_classify --config config.yaml --resume   # a single stage on its own
+uv run pyo3-miner --config config.yaml                     # all stages from scratch (same as: uv run python run.py ...)
+uv run pyo3-miner --config config.yaml --stages 3,4,5      # re-run selected stages (also: 3-5)
+uv run pyo3-miner --config config.yaml --resume            # continue after an interruption
+uv run pyo3-stage4 --config config.yaml --resume           # a single stage on its own
 uv run pytest                                              # tests (offline)
 ```
+
+Console commands (installed by `uv sync`): `pyo3-miner` (orchestrator), `pyo3-stage1` … `pyo3-stage5`, `pyo3-provenance`, `pyo3-agreement`. Paths in the config (`data/`, `categories.yaml`) are relative to the working directory, so run them from the repository root.
 
 * **Resumable.** Stage 1 and 2 checkpoint after every repository; stage 4 after every classification batch (`data/interim/stage*.checkpoint.json`). Re-run the same command with `--resume` (e.g. after a UCloud restart). Without `--resume`, a stage resets its own checkpoint and outputs.
 * **Cached.** Every raw GitHub / crates.io response is stored under `data/raw/` keyed by URL + parameters, so reruns and restarts do not spend API quota. Delete `data/raw/` to refetch. Rate limits are handled (primary: pause until reset; secondary/`Retry-After`/5xx: exponential backoff).
@@ -55,7 +57,7 @@ uv run pytest                                              # tests (offline)
 After both humans have filled `validation_sample.csv`:
 
 ```bash
-uv run python agreement.py --sample data/final/validation_sample.csv --key data/interim/validation_key.csv [--level sub_category]
+uv run pyo3-agreement --sample data/final/validation_sample.csv --key data/interim/validation_key.csv [--level sub_category]
 ```
 
 reports Cohen's κ for labeller 1 vs 2 and each labeller vs the agent, with a confusion matrix and one-vs-rest per-category counts for each pair (`data/final/agreement.json`).

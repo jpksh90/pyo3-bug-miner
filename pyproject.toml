@@ -15,8 +15,24 @@ dev = [
     "pytest==8.3.3",
 ]
 
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+include = ["pipeline", "run.py", "agreement.py"]
+
+[project.scripts]
+pyo3-miner = "run:main"
+pyo3-stage1 = "pipeline.entrypoints:stage1"
+pyo3-stage2 = "pipeline.entrypoints:stage2"
+pyo3-stage3 = "pipeline.entrypoints:stage3"
+pyo3-stage4 = "pipeline.entrypoints:stage4"
+pyo3-stage5 = "pipeline.entrypoints:stage5"
+pyo3-provenance = "pipeline.entrypoints:provenance"
+pyo3-agreement = "agreement:main"
+
 [tool.uv]
-package = false
 default-groups = ["dev"]
 
 [tool.pytest.ini_options]

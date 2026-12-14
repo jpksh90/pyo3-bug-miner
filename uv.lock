@@ -262,7 +262,7 @@ wheels = [
 [[package]]
 name = "pyo3-bug-miner"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "openai" },
     { name = "pyyaml" },
