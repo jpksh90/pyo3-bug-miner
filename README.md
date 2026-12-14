@@ -28,6 +28,15 @@ export GITHUB_TOKEN=...        # read-only public access is sufficient; never lo
 export OPENAI_API_KEY=...      # or the env var named in stage4.api_key_env
 ```
 
+## Check your setup (`doctor`)
+
+```bash
+uv run pyo3-doctor --config config.yaml            # also: uv run python run.py doctor
+uv run pyo3-doctor --config config.yaml --offline  # skip the network checks
+```
+
+Prints a PASS/WARN/FAIL checklist and exits non-zero on any FAIL. It checks the Python version, dependencies, config validity (`min_stars`, date format, sample fraction, seed, URLs), the GitHub token and LLM key env vars (set/unset only; values are never printed), an optional authenticated `GET /rate_limit` and `GET <base_url>/models` ping, the categories file (a placeholder scheme is a warning), that `data/` directories are writable, that git can resolve the pipeline commit, and any pending checkpoints to resume.
+
 ## Run, resume, reproduce
 
 ```bash
@@ -38,7 +47,7 @@ uv run pyo3-stage4 --config config.yaml --resume           # a single stage on i
 uv run pytest                                              # tests (offline)
 ```
 
-Console commands (installed by `uv sync`): `pyo3-miner` (orchestrator), `pyo3-stage1` … `pyo3-stage5`, `pyo3-provenance`, `pyo3-agreement`. Paths in the config (`data/`, `categories.yaml`) are relative to the working directory, so run them from the repository root.
+Console commands (installed by `uv sync`): `pyo3-miner` (orchestrator), `pyo3-stage1` … `pyo3-stage5`, `pyo3-provenance`, `pyo3-doctor`, `pyo3-agreement`. Paths in the config (`data/`, `categories.yaml`) are relative to the working directory, so run them from the repository root.
 
 * **Resumable.** Stage 1 and 2 checkpoint after every repository; stage 4 after every classification batch (`data/interim/stage*.checkpoint.json`). Re-run the same command with `--resume` (e.g. after a UCloud restart). Without `--resume`, a stage resets its own checkpoint and outputs.
 * **Cached.** Every raw GitHub / crates.io response is stored under `data/raw/` keyed by URL + parameters, so reruns and restarts do not spend API quota. Delete `data/raw/` to refetch. Rate limits are handled (primary: pause until reset; secondary/`Retry-After`/5xx: exponential backoff).

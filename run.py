@@ -49,10 +49,16 @@ def parse_stages(spec: str) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="PyO3 Python-Rust boundary bug mining pipeline")
+    ap.add_argument("command", nargs="?", choices=["doctor"], help="`doctor` checks the environment and exits")
     ap.add_argument("--config", default="config.yaml")
+    ap.add_argument("--offline", action="store_true", help="with doctor: skip network checks")
     ap.add_argument("--stages", default="all", help="e.g. all | 1,2 | 3-5")
     ap.add_argument("--resume", action="store_true", help="resume from checkpoints")
     args = ap.parse_args(argv)
+    if args.command == "doctor" or args.stages == "doctor":
+        from pipeline import doctor
+
+        return doctor.main(["--config", args.config] + (["--offline"] if args.offline else []))
     cfg: dict[str, Any] = load_config(args.config)
     stages = parse_stages(args.stages)
     started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
