@@ -16,7 +16,7 @@ STAGE_COMMANDS = {  # subcommand -> (stage id, module, help)
     "validate": ("5", "stage5_validate", "stage 5: validation sample"),
 }
 STAGE_IDS = ["1", "2", "3", "4", "5"]
-COMMANDS = ["doctor", *STAGE_COMMANDS, "provenance", "agreement", "run"]
+COMMANDS = ["doctor", *STAGE_COMMANDS, "provenance", "agreement", "run", "restart"]
 
 
 def parse_stages(spec: str) -> list[str]:
@@ -67,6 +67,35 @@ def run_all(cfg: dict[str, Any], stages: list[str], resume: bool, refresh: bool 
     return 0
 
 
+def restart_cmd(cfg: dict[str, Any], args: argparse.Namespace, ask=input, interactive: bool | None = None) -> int:
+    from . import restart
+    from .common import get_logger
+
+    log = get_logger()
+    paths = restart.plan(cfg, args.from_stage, args.purge_cache, args.purge_repo_cache)
+    archive = args.archive or cfg["restart"]["archive_by_default"]
+    verb = "archive" if archive else "delete"
+    print(f"Restart from stage {args.from_stage}: will {verb} {len(paths)} item(s):")
+    for p in paths:
+        print(f"  {p}")
+    if archive and paths:
+        print(f"Archive destination: {restart.archive_target(cfg)}")
+    if args.dry_run:
+        print("Dry run: nothing changed.")
+        return 0
+    if paths and not args.yes:
+        if interactive is None:
+            interactive = sys.stdin.isatty()
+        if not interactive or ask("Proceed? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Aborted (pass --yes to skip the confirmation).")
+            return 1
+    dest = restart.execute(cfg, paths, archive)
+    if dest is not None:
+        log.info("previous outputs archived to %s", dest)
+    stages = [s for s in STAGE_IDS if int(s) >= args.from_stage]
+    return run_all(cfg, stages, resume=False, refresh=args.refresh, refresh_repos=tuple(args.refresh_repo))
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="pyo3-bug-miner", description="PyO3 Python-Rust boundary bug mining pipeline")
     sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
@@ -87,6 +116,13 @@ def build_parser() -> argparse.ArgumentParser:
     add("provenance", "write data/final/provenance.json")
     r = add("run", "run stages in order (default: all) and write provenance", cached=True)
     r.add_argument("--stages", default="all", help="e.g. all | 1,2 | 3-5")
+    rs = add("restart", "clear checkpoints/outputs from a stage onward, then run again from scratch", resume=False, cached=True)
+    rs.add_argument("--from-stage", type=int, default=1, metavar="N", help="clear stage N and everything downstream (default 1)")
+    rs.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    rs.add_argument("--dry-run", action="store_true", help="only list what would be deleted; change nothing")
+    rs.add_argument("--archive", action="store_true", help="move the old outputs to restart.archive_dir instead of deleting them")
+    rs.add_argument("--purge-cache", action="store_true", help="also delete the raw API response cache (paths.raw_dir)")
+    rs.add_argument("--purge-repo-cache", action="store_true", help="also delete the repository cache (cache.path)")
     sub.add_parser("agreement", help="Cohen's kappa and confusion matrices for validation labels "
                    "(options as in agreement.py --help)")
     return ap
@@ -107,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     from .common import load_config
 
     cfg = load_config(args.config)
+    if cmd == "restart":
+        return restart_cmd(cfg, args)
     if cmd == "run":
         return run_all(cfg, parse_stages(args.stages), args.resume, args.refresh, tuple(args.refresh_repo))
     if cmd == "provenance":

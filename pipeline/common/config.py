@@ -11,7 +11,7 @@ import yaml
 
 from .. import schema
 
-REQUIRED_SECTIONS = ["researcher", "paths", "cache", "matching", "github", "crates_io", "stage1", "stage2", "stage3", "stage4", "stage5"]
+REQUIRED_SECTIONS = ["researcher", "paths", "restart", "cache", "matching", "github", "crates_io", "stage1", "stage2", "stage3", "stage4", "stage5"]
 
 
 class ConfigError(ValueError):
@@ -23,6 +23,8 @@ class ConfigError(ValueError):
 _SPEC: list[tuple[str, str]] = [
     ("researcher", "str"),
     ("paths.raw_dir", "str"), ("paths.interim_dir", "str"), ("paths.final_dir", "str"), ("paths.categories_file", "str"),
+    ("restart.archive_dir", "str"), ("restart.timestamp_format", "str"), ("restart.archive_by_default", "bool"),
+    ("restart.always_files", "dict"), ("restart.stage_files", "dict"),
     ("cache.enabled", "bool"), ("cache.path", "str"), ("cache.ttl_days", "nullnum"),
     ("matching.case_insensitive", "bool"), ("matching.word_char_class", "str"),
     ("github.token_env", "str"), ("github.api_url", "str"), ("github.graphql_url", "str"), ("github.user_agent", "str"),
@@ -115,6 +117,31 @@ def _kind_ok(v: Any, kind: str) -> bool:
     }[kind]
 
 
+def _restart_errors(cfg: dict[str, Any]) -> list[str]:
+    errs: list[str] = []
+    r = _get(cfg, "restart")
+    if not isinstance(r, dict):
+        return errs
+    groups: dict[str, Any] = {"restart.always_files": r.get("always_files")}
+    sf = r.get("stage_files")
+    for i in range(1, 6):
+        if isinstance(sf, dict):
+            if f"stage{i}" not in sf:
+                errs.append(f"missing required key restart.stage_files.stage{i}")
+            else:
+                groups[f"restart.stage_files.stage{i}"] = sf[f"stage{i}"]
+    for name, g in groups.items():
+        if not isinstance(g, dict):
+            if g is not None:
+                errs.append(f"{name}: expected dict with interim/final lists")
+            continue
+        for d in ("interim", "final"):
+            names = g.get(d)
+            if not isinstance(names, list) or not all(isinstance(n, str) and n and "/" not in n and ".." not in n for n in names):
+                errs.append(f"{name}.{d}: expected a list of plain file names (no path separators)")
+    return errs
+
+
 def validate_config(cfg: dict[str, Any]) -> list[str]:
     """Return human-readable problems (empty when the config is complete and well-formed)."""
     errors: list[str] = []
@@ -133,6 +160,7 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
             need = _REGEX_GROUPS.get(path, 0)
             if pat.groups < need:
                 errors.append(f"{path}: regex must define at least {need} capture group(s)")
+    errors += _restart_errors(cfg)
     for section, names in _REQUIRED_ENDPOINTS.items():
         eps = _get(cfg, f"{section}.endpoints")
         if isinstance(eps, dict):

@@ -26,6 +26,7 @@ All settings live in `config.yaml` (every key is validated on load; errors list 
 | Section | Main settings |
 |---|---|
 | `researcher`, `paths` | name; `raw_dir`, `interim_dir`, `final_dir`, `categories_file` |
+| `restart` | `stage_files` (outputs cleared per stage), `always_files`, `archive_dir`, `timestamp_format`, `archive_by_default` |
 | `cache` | `enabled`, `path`, `ttl_days` (`null` = never expire): persistent repository cache |
 | `github` | `token_env`, endpoints, timeouts/retries, rate-limit handling |
 | `stage1` | `min_stars`, `last_commit_after`, `discovery.*` (crates.io, code search, repo search, `extra_repos` file with one `owner/name` per line; each source has `enabled`) |
@@ -59,6 +60,18 @@ uv run pyo3-bug-miner repos --refresh-repo owner/name     # ignore it for one re
 ```
 
 `provenance.json` records cache hits vs fresh fetches per stage.
+
+Restart from scratch (clears checkpoints and outputs of a stage and everything downstream, then re-runs them):
+
+```bash
+uv run pyo3-bug-miner restart --dry-run                  # list what would be deleted
+uv run pyo3-bug-miner restart --from-stage 3 --yes       # clear stages 3-5 and re-run them
+uv run pyo3-bug-miner restart --archive                  # move old outputs to restart.archive_dir instead of deleting
+uv run pyo3-bug-miner restart --purge-cache              # also delete the raw API cache (data/raw)
+uv run pyo3-bug-miner restart --purge-repo-cache         # also delete the repository cache
+```
+
+It asks for confirmation unless `--yes` is given. The raw API cache and repository cache are kept by default (so a restart of stage 1/2 still reuses them; add `--refresh` or the purge flags to refetch). The files cleared per stage, the archive directory and the timestamp format are set in `config.yaml` under `restart`. Config, prompts and categories are never touched.
 
 Individual stages (each reads the previous stage's output and accepts `--resume`):
 
