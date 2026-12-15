@@ -19,7 +19,7 @@ export OPENAI_API_KEY=...
 uv sync
 ```
 
-`./miner <command>` runs `uv sync` and then `uv run pyo3-bug-miner`, so you never type `uv run` yourself. The examples below use it.
+`./miner <command>` is shorthand for `uv run pyo3-bug-miner <command>` (uv syncs the environment automatically), so you never type `uv run` yourself. The examples below use it.
 
 ## Configure
 
