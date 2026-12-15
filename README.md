@@ -19,6 +19,8 @@ export OPENAI_API_KEY=...
 uv sync
 ```
 
+`./miner <command>` runs the pipeline from the project's virtualenv (it runs `uv sync` first if there is none), so `uv run` is not needed. The examples below use it.
+
 ## Configure
 
 All settings live in `config.yaml` (every key is validated on load; errors list what is missing or invalid). Run `doctor` after editing.
@@ -51,17 +53,17 @@ With `aliases.engine: tree_sitter` (default) files are parsed with tree-sitter-r
 Run from the repository root; every subcommand accepts `--config` (default `config.yaml`).
 
 ```bash
-uv run pyo3-bug-miner doctor [--offline]      # check setup; exits non-zero on any FAIL
-uv run pyo3-bug-miner run                     # all stages
-uv run pyo3-bug-miner run --stages 3-5        # selected stages (e.g. 1,2 or 3-5)
-uv run pyo3-bug-miner run --resume            # continue after an interruption
+./miner doctor [--offline]      # check setup; exits non-zero on any FAIL
+./miner run                     # all stages
+./miner run --stages 3-5        # selected stages (e.g. 1,2 or 3-5)
+./miner run --resume            # continue after an interruption
 ```
 
 Repository cache: repositories already evaluated (stage 1, included or excluded) or mined (stage 2) are stored in `cache.path` and reused on later runs, across discovery sources and queries, without any API calls. Entries are invalidated when the config that affects them changes (hash stored per entry) or after `cache.ttl_days`. Stages 1/2 and `run` accept:
 
 ```bash
-uv run pyo3-bug-miner run --refresh                       # ignore the cache for all repositories
-uv run pyo3-bug-miner repos --refresh-repo owner/name     # ignore it for one repository (repeatable)
+./miner run --refresh                       # ignore the cache for all repositories
+./miner repos --refresh-repo owner/name     # ignore it for one repository (repeatable)
 ```
 
 `provenance.json` records cache hits vs fresh fetches per stage.
@@ -69,11 +71,11 @@ uv run pyo3-bug-miner repos --refresh-repo owner/name     # ignore it for one re
 Restart from scratch (clears checkpoints and outputs of a stage and everything downstream, then re-runs them):
 
 ```bash
-uv run pyo3-bug-miner restart --dry-run                  # list what would be deleted
-uv run pyo3-bug-miner restart --from-stage 3 --yes       # clear stages 3-5 and re-run them
-uv run pyo3-bug-miner restart --archive                  # move old outputs to restart.archive_dir instead of deleting
-uv run pyo3-bug-miner restart --purge-cache              # also delete the raw API cache (data/raw)
-uv run pyo3-bug-miner restart --purge-repo-cache         # also delete the repository cache
+./miner restart --dry-run                  # list what would be deleted
+./miner restart --from-stage 3 --yes       # clear stages 3-5 and re-run them
+./miner restart --archive                  # move old outputs to restart.archive_dir instead of deleting
+./miner restart --purge-cache              # also delete the raw API cache (data/raw)
+./miner restart --purge-repo-cache         # also delete the repository cache
 ```
 
 It asks for confirmation unless `--yes` is given. The raw API cache and repository cache are kept by default (so a restart of stage 1/2 still reuses them; add `--refresh` or the purge flags to refetch). The files cleared per stage, the archive directory and the timestamp format are set in `config.yaml` under `restart`. Config, prompts and categories are never touched.
@@ -81,13 +83,13 @@ It asks for confirmation unless `--yes` is given. The raw API cache and reposito
 Individual stages (each reads the previous stage's output and accepts `--resume`):
 
 ```bash
-uv run pyo3-bug-miner repos       # 1: find and filter repositories
-uv run pyo3-bug-miner mine        # 2: collect issues, PRs, commits
-uv run pyo3-bug-miner filter      # 3: dedupe and keep boundary bugs
-uv run pyo3-bug-miner classify    # 4: LLM classification
-uv run pyo3-bug-miner validate    # 5: validation sample
-uv run pyo3-bug-miner provenance  # write provenance.json
-uv run pyo3-bug-miner agreement   # Cohen's kappa after humans label the sample
+./miner repos       # 1: find and filter repositories
+./miner mine        # 2: collect issues, PRs, commits
+./miner filter      # 3: dedupe and keep boundary bugs
+./miner classify    # 4: LLM classification
+./miner validate    # 5: validation sample
+./miner provenance  # write provenance.json
+./miner agreement   # Cohen's kappa after humans label the sample
 ```
 
 `python run.py --config config.yaml` is an alias for `run`. Tests: `uv run pytest`.
