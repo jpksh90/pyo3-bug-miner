@@ -2,6 +2,4 @@
 # Run the pipeline without typing `uv run`: ./miner <subcommand> [options]   e.g. ./miner doctor, ./miner run --stages 1-2
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-uv sync --quiet
-exec uv run --no-sync pyo3-bug-miner "$@"
+exec uv run pyo3-bug-miner "$@"
