@@ -17,6 +17,8 @@ def cfg(tmp_path):
     for k in ("raw", "interim", "final"):
         c["paths"][f"{k}_dir"] = str(tmp_path / "data" / k)
     c["cache"]["path"] = str(tmp_path / "data" / "interim" / "repo_cache.jsonl")
+    c["git"]["clone_dir"] = str(tmp_path / "data" / "raw" / "clones")
+    c["github"]["http_cache"]["path"] = str(tmp_path / "data" / "raw" / "github_http_cache.sqlite")
     c["paths"]["categories_file"] = str(ROOT / "categories.yaml")
     c["crates_io"]["min_interval_seconds"] = 0
     c["stage4"]["batch_size"] = 1

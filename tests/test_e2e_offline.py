@@ -9,54 +9,95 @@ from pathlib import Path
 import pytest
 
 from pipeline import provenance, stage1_repos, stage2_mine, stage3_filter, stage4_classify, stage5_validate
+from tests.gitworld import Upstream
 from tests.transport import transport_for
 from pipeline.common import DiskCache, GitHubClient, HttpClient, read_jsonl
 from tests.test_common import Resp
 
-RUST_PATCH = "@@ -1,3 +1,4 @@\n #[pymethods]\n-    fn get(&self) -> u32 {\n+    fn get(slf: PyRef<'_, Self>) -> u32 {"
-THREAD_PATCH = "@@ -1 +1 @@\n-fn run(py: Python<'_>) {\n+fn run(py: Python<'_>) { py.allow_threads(|| {}) "
-PY_PATCH = "@@ -1 +1 @@\n-x\n+y"
 CARGO = '[package]\nname = "fastlib"\n[dependencies]\npyo3 = "0.22"\n'
+LIB0 = "use pyo3::prelude::*;\n#[pymethods]\n    fn get(&self) -> u32 {\n    1\n}\n"
+LIB1 = "use pyo3::prelude::*;\n#[pymethods]\n    fn get(slf: PyRef<'_, Self>) -> u32 {\n    1\n}\n"  # the PyRef fix
+RUN0, RUN1 = "fn run(py: Python<'_>) {\n", "fn run(py: Python<'_>) { py.allow_threads(|| {}) \n"
+_UPSTREAMS: dict[str, dict[str, str]] = {}
 
 
-def repo_node(name, stars=50, fork=False, last="2025-03-01T00:00:00Z"):
+def ensure_fastlib(cfg):
+    """Create (once per test) the real git history that stands in for github.com/alice/fastlib; returns its shas."""
+    root = Path(cfg["paths"]["raw_dir"]).parent / "upstream"
+    if str(root) not in _UPSTREAMS:
+        up = Upstream(root)
+        up.init("alice/fastlib")
+        r = "alice/fastlib"
+        sh = {"c0": up.commit(r, "initial", {"Cargo.toml": CARGO, "src/lib.rs": LIB0, "src/run.rs": RUN0,
+                                              "python/fastlib/__init__.py": "x\n", "README.md": "hi\n"})}
+        up.branch(r, "pr2", sh["c0"])
+        sh["c2"] = up.commit(r, "fix borrow", {"src/lib.rs": LIB1, "python/fastlib/__init__.py": "y\n", "docs/x.md": "d\n"})
+        up.ref(r, "refs/pull/2/head", sh["c2"])
+        up.checkout(r, "main")
+        sh["m2"] = up.commit(r, "Merge fix", {"src/lib.rs": LIB1, "python/fastlib/__init__.py": "y\n", "docs/x.md": "d\n"})
+        sh["abc"] = up.commit(r, "Release GIL during long call", {"src/run.rs": RUN1})
+        sh["def"] = up.commit(r, "update sync docs", {"README.md": "hi there\n"})
+        _UPSTREAMS[str(root)] = sh
+    cfg["git"]["clone_url_template"] = Upstream(root).url_template
+    return _UPSTREAMS[str(root)]
+
+
+def repo_node(name, sha, stars=50, fork=False, last="2025-03-01T00:00:00Z"):
     return {"nameWithOwner": name, "url": f"https://github.com/{name}", "stargazerCount": stars, "isFork": fork,
             "isArchived": False, "isPrivate": False,
-            "defaultBranchRef": {"name": "main", "target": {"oid": "sha-" + name.split("/")[1], "committedDate": last}},
+            "defaultBranchRef": {"name": "main", "target": {"oid": sha, "committedDate": last}},
             "languages": {"edges": [{"size": 10, "node": {"name": "Rust"}}, {"size": 5, "node": {"name": "Python"}}]}}
 
 
-NODES = {"alice/fastlib": repo_node("alice/fastlib"), "bob/oldlib": repo_node("bob/oldlib", stars=3),
-         "carol/forked": repo_node("carol/forked", fork=True)}
+def issue_node(number, title, body="", labels=(), created="2024-02-01T00:00:00Z", state_reason="COMPLETED", extra=None):
+    return {"id": f"I_{number}", "number": number, "title": title, "body": body, "url": f"https://github.com/alice/fastlib/issues/{number}",
+            "createdAt": created, "closedAt": "2024-02-03T00:00:00Z", "stateReason": state_reason,
+            "labels": {"nodes": [{"name": l} for l in labels]}, **(extra or {})}
 
 
-def commit_obj(sha, msg, files):
-    return {"sha": sha, "html_url": f"https://github.com/alice/fastlib/commit/{sha}",
-            "commit": {"message": msg, "author": {"date": "2024-06-01T00:00:00Z"}}, "files": files, "parents": [{}]}
-
-
-COMMITS = {
-    "c2": commit_obj("c2", "fix borrow", []), "m2": commit_obj("m2", "Merge fix", []),
-    "abc": commit_obj("abc", "Release GIL during long call", [{"filename": "src/lib.rs", "patch": THREAD_PATCH, "status": "modified"}]),
-    "def": commit_obj("def", "update sync docs", [{"filename": "README.md", "patch": "+docs", "status": "modified"}]),
-}
 ISSUES = [
-    {"number": 1, "title": "PyRef borrow panics", "body": "BorrowMutError raised", "labels": [], "state": "closed",
-     "html_url": "https://github.com/alice/fastlib/issues/1", "created_at": "2024-02-01T00:00:00Z", "closed_at": "2024-02-03T00:00:00Z"},
-    {"number": 2, "title": "Fix BorrowMutError in PyRefMut", "body": "Fixes #1", "labels": [], "state": "closed",
-     "html_url": "https://github.com/alice/fastlib/pull/2", "created_at": "2024-02-02T00:00:00Z", "closed_at": "2024-02-03T00:00:00Z",
-     "pull_request": {"merged_at": "2024-02-03T00:00:00Z"}},
-    {"number": 3, "title": "Update readme", "body": "typo", "labels": [], "state": "closed", "html_url": "x"},
-    {"number": 4, "title": "unsafe wording in docs", "body": "", "labels": [{"name": "docs"}], "state": "closed",
-     "html_url": "https://github.com/alice/fastlib/issues/4", "created_at": "2024-03-01T00:00:00Z", "closed_at": "2024-03-02T00:00:00Z"},
-    {"number": 5, "title": "pickle support", "body": "", "labels": [], "state": "closed", "state_reason": "not_planned", "html_url": "y"},
+    issue_node(1, "PyRef borrow panics", "BorrowMutError raised"),
+    issue_node(3, "Update readme", "typo", created="2024-02-04T00:00:00Z"),
+    issue_node(4, "unsafe wording in docs", labels=["docs"], created="2024-03-01T00:00:00Z"),
+    issue_node(5, "pickle support", state_reason="NOT_PLANNED", created="2024-03-05T00:00:00Z"),
 ]
+TIMELINES = {1: [{"__typename": "CrossReferencedEvent",
+                  "source": {"__typename": "PullRequest", "number": 2, "repository": {"nameWithOwner": "alice/fastlib"}}}]}
 
 
 class FakeWorld:
-    def __init__(self):
+    """Fake GitHub: search + GraphQL + crates.io. Commits, diffs and files come from the real local git repository."""
+
+    def __init__(self, shas):
         self.calls = 0
         self.paths = []
+        self.shas = shas
+        self.nodes = {"alice/fastlib": repo_node("alice/fastlib", shas["def"]), "bob/oldlib": repo_node("bob/oldlib", shas["def"], stars=3),
+                      "carol/forked": repo_node("carol/forked", shas["def"], fork=True)}
+        self.prs = [{"id": "PR_2", "number": 2, "title": "Fix BorrowMutError in PyRefMut", "body": "Fixes #1",
+                     "url": "https://github.com/alice/fastlib/pull/2", "createdAt": "2024-02-02T00:00:00Z",
+                     "closedAt": "2024-02-03T00:00:00Z", "labels": {"nodes": []}, "mergedAt": "2024-02-03T00:00:00Z",
+                     "baseRefOid": shas["c0"], "headRefOid": shas["c2"], "mergeCommit": {"oid": shas["m2"]}}]
+
+    def graphql(self, query, v):
+        if "orderBy" in query:  # stage 2 listing (one page)
+            conn = "issues" if "issues(" in query else "pullRequests"
+            nodes = ISSUES if conn == "issues" else self.prs
+            return {"data": {"repository": {conn: {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}
+        if "timelineItems" in query:  # stage 2 timelines, aliased i<N>
+            nums = [int(n) for n in re.findall(r"\bi(\d+): issue", query)]
+            return {"data": {"repository": {f"i{n}": {"id": f"I_{n}", "number": n, "timelineItems": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": TIMELINES.get(n, [])}} for n in nums}}}
+        if "pullRequest(number" in query:  # stage 2 PR details, aliased p<N>
+            nums = [int(n) for n in re.findall(r"\bp(\d+): pullRequest", query)]
+            by = {p["number"]: p for p in self.prs}
+            return {"data": {"repository": {f"p{n}": by.get(n) for n in nums}}}
+        data = {}  # stage 1 metadata
+        for k in v:
+            if k.startswith("o"):
+                i = k[1:]
+                data[f"r{i}"] = self.nodes.get(f"{v['o'+i]}/{v['n'+i]}")
+        return {"data": data}
 
     def request(self, method, url, params=None, json=None, headers=None, timeout=None):
         self.calls += 1
@@ -72,13 +113,7 @@ class FakeWorld:
         if url.endswith("/search/code"):
             return Resp(200, {"items": [{"repository": {"full_name": "carol/forked"}}, {"repository": {"full_name": "alice/fastlib"}}]})
         if url.endswith("/graphql"):
-            v = json_vars = json["variables"]
-            data = {}
-            for k in v:
-                if k.startswith("o"):
-                    i = k[1:]
-                    data[f"r{i}"] = NODES.get(f"{v['o'+i]}/{v['n'+i]}")
-            return Resp(200, {"data": data})
+            return Resp(200, self.graphql(json["query"], json["variables"]))
         m = re.search(r"repos/alice/fastlib/(.*)$", url)
         if not m:
             return Resp(404, {"message": "nf"})
@@ -87,27 +122,7 @@ class FakeWorld:
             return Resp(200, {"tree": [{"type": "blob", "path": p} for p in ("Cargo.toml", "src/lib.rs", "python/fastlib/__init__.py")]})
         if path == "contents/Cargo.toml":
             return Resp(200, None, text=CARGO)
-        if path == "issues":
-            return Resp(200, ISSUES)
-        if path == "issues/1/timeline":
-            return Resp(200, [{"event": "cross-referenced", "source": {"issue": {"number": 2, "pull_request": {}, "repository": {"full_name": "alice/fastlib"}}}}])
-        if path.startswith("issues/") and path.endswith("/timeline"):
-            return Resp(200, [])
-        if path == "pulls/2":
-            return Resp(200, {"merged_at": "2024-02-03T00:00:00Z", "merge_commit_sha": "m2"})
-        if path == "pulls/2/commits":
-            return Resp(200, [{"sha": "c2"}])
-        if path == "pulls/2/files":
-            return Resp(200, [{"filename": "src/lib.rs", "patch": RUST_PATCH, "status": "modified"},
-                              {"filename": "python/fastlib/__init__.py", "patch": PY_PATCH, "status": "modified"},
-                              {"filename": "docs/x.md", "patch": "+d"}])
-        if path == "commits":
-            return Resp(200, [{"sha": s, "parents": [{}], "html_url": COMMITS[s]["html_url"], "commit": COMMITS[s]["commit"]}
-                              for s in ("m2", "abc", "def")])
-        if path.startswith("commits/"):
-            sha = path.split("/")[1]
-            return Resp(200, COMMITS[sha]) if sha in COMMITS else Resp(404, {})
-        return Resp(404, {"message": path})
+        return Resp(404, {"message": path})  # everything else must come from git, not the REST API
 
 
 class FakeLLM:
@@ -125,7 +140,7 @@ class FakeLLM:
 
 
 def run_all(cfg, resume=False, llm=None):
-    world = FakeWorld()
+    world = FakeWorld(ensure_fastlib(cfg))
     gh = GitHubClient(cfg, transport=transport_for(world))
     crates = HttpClient(cfg["crates_io"]["api_url"], cache=DiskCache(Path(cfg["paths"]["raw_dir"]) / "crates"), session=world)
     out = {"s1": stage1_repos.run(cfg, resume, gh=gh, crates=crates), "s2": stage2_mine.run(cfg, resume, gh=gh),
@@ -164,8 +179,8 @@ def test_offline_pipeline_end_to_end(cfg):
     bugs = {b["bug_id"]: b for b in read(final / "bugs.csv")}
     pr = bugs["alice/fastlib#pr-2"]
     assert pr["category"] == "category_a" and pr["sub_category"] == "sub_a1" and pr["confidence"] == "medium"
-    assert pr["repo_stars"] == "50" and "issues/1" in pr["issue_urls"] and pr["repo_commit_sha_at_mining"] == "sha-fastlib"
-    com = bugs["alice/fastlib#commit-abc"]
+    assert pr["repo_stars"] == "50" and "issues/1" in pr["issue_urls"] and pr["repo_commit_sha_at_mining"] == ensure_fastlib(cfg)["def"]
+    com = bugs[f"alice/fastlib#commit-{ensure_fastlib(cfg)['abc']}"]
     assert com["category"] == "unclassified/other" and com["classifier_model_served"] == "gpt-test-1"
     assert [r["proposed_category"] for r in read(final / "proposed_categories.csv")] == ["brand_new"]
 
@@ -176,7 +191,7 @@ def test_offline_pipeline_end_to_end(cfg):
     prov_path = provenance.write(cfg, {"stages_run": "all"})
     prov = json.loads(prov_path.read_text())
     assert prov["researcher"] == "jpksh90" and prov["seed"] == 42
-    assert prov["counts"]["stage4_classified"] == 2 and prov["repos"][0]["commit_sha"] == "sha-fastlib"
+    assert prov["counts"]["stage4_classified"] == 2 and prov["repos"][0]["commit_sha"] == ensure_fastlib(cfg)["def"]
     assert prov["classifier"]["models_served"] == ["gpt-test-1"] and prov["classifier"]["prompt_sha256"]
     assert set(prov["pipeline_code"]) == {"commit", "branch", "dirty"}
 

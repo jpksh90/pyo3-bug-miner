@@ -218,13 +218,13 @@ def test_doctor_reports_bad_patterns(cfg):
     ok = doctor.check_patterns(cfg)
     assert all(s == doctor.PASS for s, _, _ in ok)
     cfg["stage4"]["sentence_split_regex"] = "[bad"
-    del cfg["stage2"]["timeline"]
+    graphql = cfg["stage2"].pop("graphql")
     cfg["stage4"]["user_prompt_file"] = "/nonexistent/u.md"
     res = doctor.check_patterns(cfg)
     assert any(s == doctor.FAIL and "sentence_split_regex" in d for s, _, d in res)
-    assert any(s == doctor.FAIL and "stage2.timeline" in d for s, _, d in res)
+    assert any(s == doctor.FAIL and "stage2.graphql" in d for s, _, d in res)
     cfg2 = copy.deepcopy(cfg)
     cfg2["stage4"]["sentence_split_regex"] = r"\s+"
-    cfg2["stage2"]["timeline"] = {"commit_events": [], "crossref_event": "x"}
+    cfg2["stage2"]["graphql"] = graphql
     res = doctor.check_patterns(cfg2)
     assert any(s == doctor.FAIL and "user_prompt_file" in n for s, n, _ in res)

@@ -13,6 +13,7 @@ from githubkit.retry import RetryChainDecision, RetryRateLimit, RetryServerError
 
 from .cache import DiskCache, cache_key
 from .config import endpoint
+from .http_cache import DiskCacheStrategy
 from .log import get_logger
 from .token_bucket import EngageOnRateLimit, TokenBucketThrottler
 
@@ -168,7 +169,7 @@ class GitHubClient:
     """GitHub access through the githubkit SDK (auth, retry on rate limits and 5xx, timeouts).
 
     Keeps a small dict-returning surface (`get`, `paginate`, `graphql`) so the pipeline stages work on plain JSON.
-    No response caching: every call goes to the API.
+    Responses are cached on disk (ETag revalidation): an unchanged resource costs a free `304`, not quota.
     """
 
     def __init__(self, cfg: dict[str, Any], transport: Any = None, token: str | None = None):
@@ -181,7 +182,8 @@ class GitHubClient:
         throttler = TokenBucketThrottler.from_cfg(cfg)
         self._gh = GitHub(
             token or None, base_url=g["api_url"], user_agent=g["user_agent"], timeout=g["timeout_seconds"],
-            transport=transport, http_cache=False, throttler=throttler,
+            transport=transport, throttler=throttler,
+            **self._cache_options(g),
             auto_retry=EngageOnRateLimit(RetryChainDecision(RetryRateLimit(retries), RetryServerError(retries)), throttler),
         )
         self.cfg = cfg
@@ -190,6 +192,13 @@ class GitHubClient:
         self.per_page = g["per_page"]
         self._negative = set(g["negative_cache_statuses"])
         self.stats = {"requests": 0}
+
+    @staticmethod
+    def _cache_options(g: dict[str, Any]) -> dict[str, Any]:
+        hc = g["http_cache"]
+        if not hc["enabled"]:
+            return {"http_cache": False}
+        return {"http_cache": True, "cache_strategy": DiskCacheStrategy(hc["path"], hc["max_size_mb"] * 1024 * 1024)}
 
     def request(self, method: str, path: str, params: dict[str, Any] | None = None, json_body: Any = None,
                 accept: str | None = None, as_text: bool = False) -> dict[str, Any]:

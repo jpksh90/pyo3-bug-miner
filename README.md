@@ -21,6 +21,8 @@ uv sync
 
 `./miner <command>` is shorthand for `uv run pyo3-bug-miner <command>` (uv syncs the environment automatically), so you never type `uv run` yourself. The examples below use it.
 
+Stage 2 clones each included repository (bare, under `data/raw/clones`) and reads commit history, diffs, pull-request heads and Rust sources from it, so those cost no GitHub API quota; issues and pull requests come from GraphQL. Clones can be deleted at any time (`git.delete_after_mining: true` does it automatically) and are re-created on demand.
+
 ## Configure
 
 All settings live in `config.yaml` (every key is validated on load; errors list what is missing or invalid). Run `doctor` after editing.
@@ -31,6 +33,8 @@ All settings live in `config.yaml` (every key is validated on load; errors list 
 | `restart` | `stage_files` (outputs cleared per stage), `always_files`, `archive_dir`, `timestamp_format`, `archive_by_default` |
 | `cache` | `enabled`, `path`, `ttl_days` (`null` = never expire): persistent repository cache |
 | `github` | `token_env`, endpoints, timeouts/retries, token-bucket pacing after a rate-limit response (`rate_limit.mode`) |
+| `git` | `clone_dir` (bare clones used by stage 2), `clone_url_template`, `delete_after_mining`, `diff` |
+| `parallel` | `workers.stage1`, `workers.stage2`, `workers.stage4`: threads per stage (1 = sequential); `github.rate_limit.max_concurrency` caps in-flight GitHub requests |
 | `aliases` | alias-aware matching: `enabled`, `engine` (`tree_sitter` or `regex`), `fallback_to_regex`, `name_fallback`, `tree_sitter` (grammar, node kinds, field names, path keywords), `ref`, `max_depth`, `definitions` (regex-engine patterns for `type X = ..;`, `use .. as X;`, newtypes), `canonical` (PyO3 names → keywords/markers, `builtin` equivalences such as `PyObject`), `text_ignore_names`, `ignore_names`, `apply_to` |
 | `stage1` | `min_stars`, `last_commit_after`, `discovery.*` (crates.io, code search, repo search, `extra_repos` file with one `owner/name` per line; each source has `enabled`) |
 | `stage2` | `keywords` for issues/PRs/commits, closing-keyword regex, PyO3 file markers |
@@ -78,7 +82,7 @@ Restart from scratch (clears checkpoints and outputs of a stage and everything d
 ./miner restart --purge-repo-cache         # also delete the repository cache
 ```
 
-It asks for confirmation unless `--yes` is given. The raw API cache and repository cache are kept by default (so a restart of stage 1/2 still reuses them; add `--refresh` or the purge flags to refetch). The files cleared per stage, the archive directory and the timestamp format are set in `config.yaml` under `restart`. Config, prompts and categories are never touched.
+It asks for confirmation unless `--yes` is given. The raw cache (`data/raw`: ETag HTTP cache and the bare git clones) and the repository cache are kept by default (so a restart of stage 1/2 still reuses them; add `--refresh` or the purge flags to refetch). The files cleared per stage, the archive directory and the timestamp format are set in `config.yaml` under `restart`. Config, prompts and categories are never touched.
 
 Individual stages (each reads the previous stage's output and accepts `--resume`):
 

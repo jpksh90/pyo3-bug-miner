@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -17,8 +18,8 @@ from .text import utcnow_iso
 
 STAGE_CONFIG_KEYS: dict[str, list[str]] = {  # config paths whose values influence each stage's per-repo result
     "stage1": ["stage1", "matching", "github.endpoints", "github.raw_accept_header"],
-    "aliases": ["aliases", "matching", "github.endpoints", "github.raw_accept_header", "stage1.rust_extensions"],
-    "stage2": ["stage2", "aliases", "matching", "github.endpoints", "stage1.python_extensions", "stage1.rust_extensions"],
+    "aliases": ["aliases", "matching", "github.endpoints", "git.diff", "github.raw_accept_header", "stage1.rust_extensions"],
+    "stage2": ["stage2", "aliases", "matching", "github.endpoints", "git.diff", "git.status_names", "stage1.python_extensions", "stage1.rust_extensions"],
 }
 STAGE_CONFIG_EXCLUDE: dict[str, list[str]] = {"stage1": ["stage1.discovery.code_search", "stage1.discovery.repo_search",
                                                          "stage1.discovery.crates_io", "stage1.discovery.extra_repos",
@@ -61,6 +62,7 @@ class RepoCache:
         self.ttl_days = c["ttl_days"]
         self.refresh = refresh
         self.refresh_repos = {r.lower() for r in refresh_repos}
+        self._lock = threading.RLock()  # stage 2 workers read and write the cache concurrently
         self.hits: dict[str, int] = {}
         self.fresh: dict[str, int] = {}
         self._hash = {s: config_hash(cfg, s) for s in STAGE_CONFIG_KEYS}
@@ -80,19 +82,21 @@ class RepoCache:
 
     def get(self, stage: str, full_name: str) -> dict[str, Any] | None:
         repo = full_name.lower()
-        e = self._entries.get((stage, repo)) if self.enabled else None
-        if e is not None and self._valid(stage, repo, e):
-            self.hits[stage] = self.hits.get(stage, 0) + 1
-            return e["data"]
+        with self._lock:
+            e = self._entries.get((stage, repo)) if self.enabled else None
+            if e is not None and self._valid(stage, repo, e):
+                self.hits[stage] = self.hits.get(stage, 0) + 1
+                return e["data"]
         return None
 
     def put(self, stage: str, full_name: str, data: dict[str, Any]) -> None:
-        self.fresh[stage] = self.fresh.get(stage, 0) + 1
-        if not self.enabled:
-            return
-        e = {"stage": stage, "repo": full_name.lower(), "config_hash": self._hash[stage], "cached_at": utcnow_iso(), "data": data}
-        append_jsonl(self.path, [e])
-        self._entries[(stage, e["repo"])] = e
+        with self._lock:
+            self.fresh[stage] = self.fresh.get(stage, 0) + 1
+            if not self.enabled:
+                return
+            e = {"stage": stage, "repo": full_name.lower(), "config_hash": self._hash[stage], "cached_at": utcnow_iso(), "data": data}
+            append_jsonl(self.path, [e])
+            self._entries[(stage, e["repo"])] = e
 
     def stats(self, stage: str) -> dict[str, int]:
         return {"cache_hits": self.hits.get(stage, 0), "fresh_fetches": self.fresh.get(stage, 0)}

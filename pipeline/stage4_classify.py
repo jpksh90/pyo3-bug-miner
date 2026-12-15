@@ -17,6 +17,7 @@ import re
 from typing import Any, Callable
 
 from . import schema
+from .common.parallel import run_parallel
 from .common import Checkpoint, dir_for, fmt, get_logger, load_categories, rx
 from .common.config import read_template
 from .common.jsonl import append_jsonl, read_jsonl
@@ -228,8 +229,11 @@ def run(cfg: dict[str, Any], resume: bool = True, llm: LLMCall | None = None) ->
     bs = cfg["stage4"]["batch_size"]
     for i in range(0, len(todo), bs):
         batch, rows, props = todo[i : i + bs], [], []
-        for bug in batch:
-            row, p = classify_one(cfg, categories, system, bug, llm)  # type: ignore[arg-type]
+        results: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+        run_parallel(batch, lambda bug: classify_one(cfg, categories, system, bug, llm),  # type: ignore[arg-type]
+                     cfg["parallel"]["workers"]["stage4"], lambda bug, res: results.__setitem__(bug["bug_id"], res))
+        for bug in batch:  # batch order, not completion order, so the output file is reproducible
+            row, p = results[bug["bug_id"]]
             row["prompt_sha256"] = prompt_sha
             rows.append(row)
             props += p

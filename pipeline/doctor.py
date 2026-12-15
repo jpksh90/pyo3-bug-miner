@@ -279,6 +279,18 @@ def check_git(root: Path) -> list[Result]:
     return [(PASS if not dirty else WARN, "git commit", sha[:12] + (" (working tree dirty; recorded in provenance)" if dirty else ""))]
 
 
+def check_clones(cfg: dict[str, Any]) -> list[Result]:
+    """Stage 2 reads commits, diffs and sources from local clones: git must run and the clone directory must be writable."""
+    g = cfg["git"]
+    try:
+        ver = subprocess.run([g["executable"], "--version"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return [(FAIL, "git (clones)", f"{g['executable']!r} not runnable; stage 2 needs it to clone repositories")]
+    d = Path(g["clone_dir"])
+    ok = _writable(d)
+    return [(PASS, "git (clones)", ver), (PASS if ok else FAIL, "git clone_dir", f"{d} " + ("writable" if ok else "not writable"))]
+
+
 def check_cache(cfg: dict[str, Any]) -> list[Result]:
     c = cfg["cache"]
     if not c["enabled"]:
@@ -319,7 +331,7 @@ def run_checks(cfg: dict[str, Any], offline: bool = False, env: dict[str, str] |
 
         session = requests.Session()
     root = root or Path(__file__).resolve().parent.parent
-    return (check_python() + check_dependencies() + check_config(cfg) + check_patterns(cfg) + check_aliases(cfg) + check_cache(cfg) + check_discovery(cfg) + check_github(cfg, offline, env, session)
+    return (check_python() + check_dependencies() + check_config(cfg) + check_patterns(cfg) + check_aliases(cfg) + check_clones(cfg) + check_cache(cfg) + check_discovery(cfg) + check_github(cfg, offline, env, session)
             + check_llm(cfg, offline, env, session) + check_categories(cfg) + check_dirs(cfg)
             + check_git(root) + check_state(cfg))
 

@@ -38,7 +38,12 @@ _SPEC: list[tuple[str, str]] = [
     ("github.timeout_seconds", "num"), ("github.per_page", "int"),
     ("github.graphql_batch_size", "int"), ("github.search_result_cap", "int"),
     ("github.negative_cache_statuses", "list"),
-    ("github.endpoints", "dict"), ("github.rate_limit.mode", "str"), ("github.rate_limit.search_path_prefix", "str"),
+    ("github.endpoints", "dict"), ("github.http_cache.enabled", "bool"), ("github.http_cache.path", "str"), ("github.http_cache.max_size_mb", "int"),
+    ("github.rate_limit.mode", "str"), ("github.rate_limit.search_path_prefix", "str"), ("github.rate_limit.max_concurrency", "int"),
+    ("git.executable", "str"), ("git.clone_dir", "str"), ("git.clone_url_template", "str"), ("git.clone_args", "strlist"),
+    ("git.timeout_seconds", "num"), ("git.fetch_batch_size", "int"), ("git.pr_ref_template", "str"), ("git.empty_tree", "str"),
+    ("git.delete_after_mining", "bool"), ("git.diff.context_lines", "int"), ("git.diff.find_renames", "bool"), ("git.status_names", "dict"),
+    ("parallel.workers.stage1", "int"), ("parallel.workers.stage2", "int"), ("parallel.workers.stage4", "int"),
     ("github.rate_limit.default.rate_per_second", "num"), ("github.rate_limit.default.burst", "int"),
     ("github.rate_limit.search.rate_per_second", "num"), ("github.rate_limit.search.burst", "int"),
     ("crates_io.api_url", "str"), ("crates_io.crate", "str"), ("crates_io.min_interval_seconds", "num"),
@@ -65,9 +70,12 @@ _SPEC: list[tuple[str, str]] = [
     ("stage2.keywords", "strlist"), ("stage2.match_fields", "strlist"), ("stage2.max_items_per_repo", "nullint"),
     ("stage2.commit_scan_max_pages", "nullint"), ("stage2.max_diff_chars_per_file", "int"),
     ("stage2.max_files_per_candidate", "int"), ("stage2.max_commit_messages_per_item", "int"),
-    ("stage2.skip_merge_commits", "bool"), ("stage2.pyo3_file_markers", "strlist"), ("stage2.issue_query_params", "dict"),
+    ("stage2.skip_merge_commits", "bool"), ("stage2.pyo3_file_markers", "strlist"), ("stage2.commit_url_template", "str"),
     ("stage2.skip_state_reasons", "list"), ("stage2.closing_keyword_regex", "regex"),
-    ("stage2.timeline.commit_events", "strlist"), ("stage2.timeline.crossref_event", "str"),
+    ("stage2.graphql.page_size", "int"), ("stage2.graphql.batch_size", "int"), ("stage2.graphql.issue_states", "strlist"),
+    ("stage2.graphql.pr_states", "strlist"), ("stage2.graphql.order", "dict"), ("stage2.graphql.timeline_item_types", "strlist"),
+    ("stage2.graphql.timeline_page_size", "int"), ("stage2.graphql.item_fields", "str"), ("stage2.graphql.issue_extra_fields", "str"),
+    ("stage2.graphql.pr_extra_fields", "str"), ("stage2.graphql.pr_detail_fields", "str"), ("stage2.graphql.timeline_fields", "str"),
     ("stage3.dedupe_priority", "strlist"), ("stage3.text_header_format", "str"), ("stage3.short_id_length", "int"),
     ("stage3.diff_changed_prefixes", "strlist"), ("stage3.diff_header_prefixes", "strlist"),
     ("stage3.binding_rust_markers", "strlist"), ("stage3.min_binding_hits", "int"),
@@ -88,8 +96,7 @@ _SPEC: list[tuple[str, str]] = [
     ("stage5.stratify_by", "str"), ("stage5.labellers", "strlist"), ("stage5.agent_prefix", "str"),
 ]
 _REGEX_GROUPS = {"stage1.discovery.github_url_regex": 2, "stage2.closing_keyword_regex": 1, "stage4.json_fence_regex": 1}
-_REQUIRED_ENDPOINTS = {"github": ["rate_limit", "git_tree", "contents", "issues", "issue_timeline", "pull", "pull_files",
-                                  "pull_commits", "commits", "commit", "search_code", "search_repositories"],
+_REQUIRED_ENDPOINTS = {"github": ["rate_limit", "git_tree", "contents", "pull_files", "commit", "search_code", "search_repositories"],
                        "crates_io": ["reverse_dependencies", "crate"]}
 _MISSING = object()
 

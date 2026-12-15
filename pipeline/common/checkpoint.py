@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -20,19 +21,22 @@ class Checkpoint:
         elif self.path.exists():
             self.path.unlink()
         self._done = set(self.state["done"])
+        self._lock = threading.Lock()
 
     def is_done(self, key: str) -> bool:
         return key in self._done
 
     def mark_done(self, key: str) -> None:
-        if key not in self._done:
-            self._done.add(key)
-            self.state["done"].append(key)
-        self.save()
+        with self._lock:
+            if key not in self._done:
+                self._done.add(key)
+                self.state["done"].append(key)
+            self.save()
 
     def set_meta(self, key: str, value: Any) -> None:
-        self.state["meta"][key] = value
-        self.save()
+        with self._lock:
+            self.state["meta"][key] = value
+            self.save()
 
     def get_meta(self, key: str, default: Any = None) -> Any:
         return self.state["meta"].get(key, default)

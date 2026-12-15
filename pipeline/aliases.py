@@ -14,7 +14,8 @@ import re
 from typing import Any, Iterable
 
 from .aliases_ast import AstAliasGraph, AstUnavailable
-from .common import GitHubClient, endpoint, fmt, get_logger, rx
+from .common import fmt, get_logger, rx
+from .common.gitrepo import GitError
 
 log = get_logger()
 
@@ -189,33 +190,30 @@ def build_alias_map(cfg: dict[str, Any], sources: list[tuple[str, str]]) -> tupl
     return amap, meta
 
 
-def scan_repo(cfg: dict[str, Any], gh: GitHubClient, repo: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]], dict[str, Any]]:
-    """Fetch the repo's Rust sources at aliases.ref and return (ref, alias map, meta). Raises ApiError on transient failures."""
+def scan_repo(cfg: dict[str, Any], local: Any, repo: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]], dict[str, Any]]:
+    """Read the repo's Rust sources at aliases.ref from the local clone and return (ref, alias map, meta)."""
     a = cfg["aliases"]
     name = repo["full_name"]
     ref = repo["commit_sha"] if a["ref"] == "commit_sha" else repo["default_branch"]
-    tree = gh.get(endpoint(cfg, "github", "git_tree", repo=name, sha=ref), {"recursive": "1"})
-    if tree["status"] >= 400 or not tree["data"]:
+    try:
+        tree = local.tree(ref)
+    except GitError:  # e.g. the ref does not exist in the clone
         return ref, {}, {"engine": a["engine"], "files_scanned": 0, "parse_error_files": 0, "regex_fallback_files": 0}
     exts = tuple(cfg["stage1"]["rust_extensions"])
     skip = [rx(p) for p in a["exclude_path_regexes"]]
     pyo3_dirs = [m.rsplit("/", 1)[0] + "/" for m in repo.get("pyo3_manifests", []) if "/" in m]
-    files = [e for e in tree["data"].get("tree", [])
+    files = [e for e in tree
              if e.get("type") == "blob" and e["path"].endswith(exts) and (e.get("size") or 0) <= a["max_file_bytes"]
              and not any(p.search(e["path"]) for p in skip)]
     files.sort(key=lambda e: (not any(e["path"].startswith(d) for d in pyo3_dirs), e["path"]))
-    sources: list[tuple[str, str]] = []
-    for e in files[: a["max_rust_files"]]:
-        raw = gh.get(endpoint(cfg, "github", "contents", repo=name, path=e["path"]), {"ref": ref},
-                     accept=cfg["github"]["raw_accept_header"], as_text=True)
-        if raw["status"] >= 400 or not raw["data"]:
-            continue
-        sources.append((e["path"], raw["data"]))
+    wanted = [e["path"] for e in files[: a["max_rust_files"]]]
+    contents = local.read_files(ref, wanted)
+    sources = [(p, contents[p]) for p in wanted if contents.get(p)]
     amap, meta = build_alias_map(cfg, sources)
     return ref, amap, meta
 
 
-def get_alias_map(cfg: dict[str, Any], gh: GitHubClient, rcache: Any,
+def get_alias_map(cfg: dict[str, Any], local: Any, rcache: Any,
                   repo: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """(alias map, meta) for a repo, served from the repo cache when the entry is for the same commit SHA."""
     if not cfg["aliases"]["enabled"]:
@@ -224,6 +222,6 @@ def get_alias_map(cfg: dict[str, Any], gh: GitHubClient, rcache: Any,
     hit = rcache.get("aliases", repo["full_name"])
     if hit is not None and hit.get("ref") == ref:
         return hit["aliases"], hit.get("meta") or {"engine": "unknown"}
-    ref, amap, meta = scan_repo(cfg, gh, repo)
+    ref, amap, meta = scan_repo(cfg, local, repo)
     rcache.put("aliases", repo["full_name"], {"ref": ref, "aliases": amap, "meta": meta})
     return amap, meta

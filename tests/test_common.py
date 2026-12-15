@@ -134,3 +134,33 @@ def test_stage1_fails_fast_without_token_for_code_search(cfg, no_token):
     gh = GitHubClient(cfg)
     with pytest.raises(ConfigError, match="GITHUB_TOKEN"):
         discovery.discover_all(cfg, gh, None)
+
+
+def test_http_cache_revalidates_with_etag_and_serves_304_from_disk(cfg):
+    seen = []
+
+    def handler(req):
+        seen.append(dict(req.headers))  # copy: hishel mutates the request object after a 304
+        if req.headers.get("if-none-match") == '"v1"':
+            return httpx.Response(304, headers={"etag": '"v1"'})
+        return httpx.Response(200, json={"n": 1}, headers={"etag": '"v1"'})
+
+    assert _gh(cfg, handler).get("repos/a/b")["data"] == {"n": 1}
+    assert "if-none-match" not in seen[0]
+    # a brand-new client (a later run) reuses the on-disk cache: conditional request, body served from the cache
+    second = _gh(cfg, handler).get("repos/a/b")
+    assert second["status"] == 200 and second["data"] == {"n": 1}
+    assert seen[1]["if-none-match"] == '"v1"'
+
+
+def test_http_cache_can_be_disabled(cfg):
+    cfg["github"]["http_cache"]["enabled"] = False
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return httpx.Response(200, json={}, headers={"etag": '"v1"'})
+
+    gh = _gh(cfg, handler)
+    gh.get("x"); gh.get("x")
+    assert all("if-none-match" not in r.headers for r in seen)

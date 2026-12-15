@@ -10,7 +10,7 @@ resolution. Node kinds, field names and path conventions all come from `aliases.
 from __future__ import annotations
 
 import importlib
-from functools import lru_cache
+import threading
 from typing import Any, Iterable
 
 from .common import get_logger
@@ -22,8 +22,17 @@ class AstUnavailable(RuntimeError):
     """tree-sitter or the configured grammar cannot be loaded."""
 
 
-@lru_cache(maxsize=None)
+_local = threading.local()  # tree-sitter Parser objects are not thread-safe: one per thread
+
+
 def _parser(module: str, function: str) -> Any:
+    cache = _local.__dict__.setdefault("parsers", {})
+    if (module, function) not in cache:
+        cache[(module, function)] = _make_parser(module, function)
+    return cache[(module, function)]
+
+
+def _make_parser(module: str, function: str) -> Any:
     try:
         from tree_sitter import Language, Parser
 

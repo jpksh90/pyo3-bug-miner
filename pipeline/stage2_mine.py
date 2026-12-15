@@ -14,9 +14,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import schema
+from . import items_graphql, schema
 from .aliases import AliasIndex, get_alias_map, merge_via
-from .common import Checkpoint, RepoCache, GitHubClient, ApiError, dir_for, endpoint, get_logger, rx
+from .common.parallel import run_parallel
+from .common import Checkpoint, RepoCache, GitHubClient, ApiError, dir_for, endpoint, fmt, get_logger, rx
+from .common.gitrepo import GitError, LazyLocal
 from .common.jsonl import append_jsonl, read_jsonl, write_jsonl
 from .common.text import KeywordMatcher
 
@@ -81,14 +83,21 @@ def restrict_files(cfg: dict[str, Any], repo: dict[str, Any], files: list[dict[s
 
 
 class RepoMiner:
-    def __init__(self, cfg: dict[str, Any], gh: GitHubClient, repo: dict[str, Any], aliases: AliasIndex | None = None):
+    """Mines one repository. Issues and PRs come from GraphQL; commits, diffs and PR heads from a local clone.
+
+    The REST API is only a fallback for a commit or PR diff that cannot be fetched into the clone.
+    """
+
+    def __init__(self, cfg: dict[str, Any], gh: GitHubClient, repo: dict[str, Any], aliases: AliasIndex | None = None,
+                 local: Any = None):
         self.cfg, self.gh, self.repo = cfg, gh, repo
         self.aliases = aliases or AliasIndex(cfg)
         self.name = repo["full_name"]
+        self.local = local if local is not None else LazyLocal(cfg, self.name, repo.get("commit_sha"))
         self.matcher = KeywordMatcher.from_cfg(cfg, cfg["stage2"]["keywords"])
         self.fields = set(cfg["stage2"]["match_fields"])
-        self._commit_cache: dict[str, dict[str, Any]] = {}
-        self._pr_cache: dict[int, dict[str, Any] | None] = {}
+        self._commit_cache: dict[str, dict[str, Any] | None] = {}
+        self._pr: dict[int, dict[str, Any] | None] = {}  # PR number -> {mergedAt, mergeCommit, baseRefOid, headRefOid, ...}
 
     # -- helpers -----------------------------------------------------------
     def match(self, title: str, body: str, labels: list[str]) -> tuple[list[str], list[str], dict[str, list[str]]]:
@@ -108,26 +117,47 @@ class RepoMiner:
         return [k for k in self.matcher.keywords if k in direct or k in via], direct, via
 
     def commit(self, sha: str) -> dict[str, Any] | None:
+        """Commit message/date/parents (REST-shaped), from the clone; the REST API only if git cannot supply it."""
         if sha not in self._commit_cache:
-            r = self.gh.get(endpoint(self.cfg, "github", "commit", repo=self.name, sha=sha))
-            self._commit_cache[sha] = r["data"] if r["status"] < 400 else None  # type: ignore[assignment]
+            lc = self.local.commit(sha)
+            if lc is None:
+                self.local.fetch_commits([sha])
+                lc = self.local.commit(sha)
+            if lc is not None:
+                self._commit_cache[sha] = {"sha": sha, "commit": {"message": lc["message"], "author": {"date": lc["date"]}},
+                                           "parents": [{"sha": p} for p in lc["parents"]]}
+            else:
+                r = self.gh.get(endpoint(self.cfg, "github", "commit", repo=self.name, sha=sha))
+                self._commit_cache[sha] = r["data"] if r["status"] < 400 else None  # type: ignore[assignment]
         return self._commit_cache[sha]
 
-    def pr(self, number: int) -> dict[str, Any] | None:
-        if number not in self._pr_cache:
-            r = self.gh.get(endpoint(self.cfg, "github", "pull", repo=self.name, number=number))
-            self._pr_cache[number] = r["data"] if r["status"] < 400 else None
-        return self._pr_cache[number]
+    def commit_files(self, sha: str) -> list[dict[str, Any]]:
+        if self.local.has(sha):
+            return self.local.commit_files(sha)
+        c = self.commit(sha)  # REST fallback response carries the files
+        return (c or {}).get("files", []) or []
+
+    def pr_meta(self, number: int) -> dict[str, Any] | None:
+        return self._pr.get(number)
 
     def pr_files(self, number: int) -> list[dict[str, Any]]:
-        return list(self.gh.paginate(endpoint(self.cfg, "github", "pull_files", repo=self.name, number=number)))
+        meta = self.pr_meta(number) or {}
+        files = None
+        if meta.get("baseRefOid") and meta.get("headRefOid"):
+            files = self.local.pr_files(meta["baseRefOid"], meta["headRefOid"])
+        if files is None:  # head not fetchable (or no metadata): ask the API
+            files = list(self.gh.paginate(endpoint(self.cfg, "github", "pull_files", repo=self.name, number=number)))
+        return files
 
-    def pr_commits(self, number: int) -> list[dict[str, Any]]:
-        return list(self.gh.paginate(endpoint(self.cfg, "github", "pull_commits", repo=self.name, number=number)))
+    def pr_commits(self, number: int) -> list[str]:
+        meta = self.pr_meta(number) or {}
+        base, head = meta.get("baseRefOid"), meta.get("headRefOid")
+        if base and head and self.local.has(base) and self.local.has(head):
+            return self.local.rev_list(head, base)
+        return []
 
-    def commit_files(self, sha: str) -> list[dict[str, Any]]:
-        c = self.commit(sha)
-        return (c or {}).get("files", []) or []
+    def commit_url(self, sha: str) -> str:
+        return fmt(self.cfg["stage2"]["commit_url_template"], repo=self.name, sha=sha)
 
     def base_record(self, kind: str, ident: str, url: str) -> dict[str, Any]:
         return {
@@ -135,79 +165,105 @@ class RepoMiner:
             "repo_commit_sha_at_mining": self.repo["commit_sha"],
         }
 
+    def timeline_links(self, events: list[dict[str, Any]]) -> tuple[list[str], list[int]]:
+        """(commit shas that closed/referenced the issue, same-repository PR numbers that cross-reference it)."""
+        shas: list[str] = []
+        prs: list[int] = []
+        for ev in events:
+            kind = ev.get("__typename")
+            if kind == "ClosedEvent":
+                closer = ev.get("closer") or {}
+                if closer.get("__typename") == "Commit" and closer.get("oid"):
+                    shas.append(closer["oid"])
+            elif kind == "ReferencedEvent":
+                if (ev.get("commit") or {}).get("oid"):
+                    shas.append(ev["commit"]["oid"])
+            elif kind == "CrossReferencedEvent":
+                src = ev.get("source") or {}
+                repo_full = ((src.get("repository") or {}).get("nameWithOwner") or "").lower()
+                if src.get("__typename") == "PullRequest" and repo_full == self.name.lower():
+                    prs.append(src["number"])
+        return shas, prs
+
     # -- issues & PRs -------------------------------------------------------
     def mine_items(self) -> list[dict[str, Any]]:
         s2 = self.cfg["stage2"]
-        out: list[dict[str, Any]] = []
-        n = 0
-        for it in self.gh.paginate(endpoint(self.cfg, "github", "issues", repo=self.name), dict(s2["issue_query_params"])):
-            labels = [l["name"] if isinstance(l, dict) else str(l) for l in it.get("labels", [])]
-            title, body = it.get("title") or "", it.get("body") or ""
-            is_pr = "pull_request" in it
-            if is_pr:
-                if not (it.get("pull_request") or {}).get("merged_at"):
-                    continue
-            elif it.get("state_reason") in s2["skip_state_reasons"]:
+        skip = {r.lower() for r in s2["skip_state_reasons"]}
+        nodes = [("issue", n) for n in items_graphql.list_issues(self.cfg, self.gh, self.name)]
+        nodes += [("pr", n) for n in items_graphql.list_prs(self.cfg, self.gh, self.name)]
+        nodes.sort(key=lambda kn: (kn[1].get("createdAt") or "", kn[1]["number"]))  # the order the REST issue listing used
+        matched: list[tuple[str, dict[str, Any], list[str], list[str], dict[str, list[str]]]] = []
+        for kind, it in nodes:
+            if kind == "issue" and (it.get("stateReason") or "").lower() in skip:
                 continue
-            hits, direct, via = self.match(title, body, labels)
+            hits, direct, via = self.match(it.get("title") or "", it.get("body") or "", it["labels"])
             if not hits:
                 continue
-            n += 1
-            if s2["max_items_per_repo"] and n > s2["max_items_per_repo"]:
+            if s2["max_items_per_repo"] and len(matched) >= s2["max_items_per_repo"]:
                 break
-            rec = self.mine_pr(it, labels, hits, direct, via) if is_pr else self.mine_issue(it, labels, hits, direct, via)
-            out.append(rec)
+            matched.append((kind, it, hits, direct, via))
+        if not matched:
+            return []
+
+        # one batched round per kind of detail, then one git fetch for everything that must be local
+        timelines = items_graphql.issue_timelines(self.cfg, self.gh, self.name, [it["number"] for k, it, *_ in matched if k == "issue"])
+        links = {n: self.timeline_links(ev) for n, ev in timelines.items()}
+        for k, it, *_ in matched:
+            if k == "pr":
+                self._pr[it["number"]] = it
+        xref = sorted({p for _, prs in links.values() for p in prs} - set(self._pr))
+        for n, meta in items_graphql.pr_details(self.cfg, self.gh, self.name, xref).items():
+            self._pr[n] = meta
+        merged = {n for n, m in self._pr.items() if m and m.get("mergedAt")}
+        pr_items = {it["number"] for k, it, *_ in matched if k == "pr"}
+        self.local.fetch_pr_heads(sorted((pr_items | set(xref)) & merged))
+        self.local.fetch_commits(sorted({s for shas, _ in links.values() for s in shas}))
+
+        out: list[dict[str, Any]] = []
+        for kind, it, hits, direct, via in matched:
+            if kind == "pr":
+                out.append(self.mine_pr(it, hits, direct, via))
+            else:
+                shas, prs = links.get(it["number"], ([], []))
+                out.append(self.mine_issue(it, shas, [p for p in prs if p in merged], hits, direct, via))
         return out
 
-    def mine_pr(self, it: dict[str, Any], labels: list[str], hits: list[str], direct: list[str], via: dict[str, list[str]]) -> dict[str, Any]:
+    def mine_pr(self, it: dict[str, Any], hits: list[str], direct: list[str], via: dict[str, list[str]]) -> dict[str, Any]:
         num = it["number"]
-        rec = self.base_record(schema.KIND_PR, str(num), it["html_url"])
-        shas = [c["sha"] for c in self.pr_commits(num)]
-        pr = self.pr(num) or {}
-        if pr.get("merge_commit_sha"):
-            shas.append(pr["merge_commit_sha"])
+        rec = self.base_record(schema.KIND_PR, str(num), it["url"])
+        shas = self.pr_commits(num)
+        merge_sha = (it.get("mergeCommit") or {}).get("oid")
+        if merge_sha:
+            shas.append(merge_sha)
         files = restrict_files(self.cfg, self.repo, self.pr_files(num), self.aliases)
         rec.update({
-            "number": num, "title": it.get("title"), "body": it.get("body") or "", "labels": labels,
-            "created_at": it.get("created_at"), "closed_at": it.get("closed_at"),
-            "merged_at": (it.get("pull_request") or {}).get("merged_at"),
+            "number": num, "title": it.get("title"), "body": it.get("body") or "", "labels": it["labels"],
+            "created_at": it.get("createdAt"), "closed_at": it.get("closedAt"), "merged_at": it.get("mergedAt"),
             "matched_keywords": hits, "matched_keywords_direct": direct, "matched_via_alias": via,
             "linked_shas": sorted(set(shas)), "linked_prs": [], "linked_issues": closing_refs(self.cfg, (it.get("title") or "") + "\n" + (it.get("body") or "")),
-            "merge_commit_sha": pr.get("merge_commit_sha"), "files": files,
+            "merge_commit_sha": merge_sha, "files": files,
             "commit_messages": [], "commit_dates": [],
         })
         return rec
 
-    def mine_issue(self, it: dict[str, Any], labels: list[str], hits: list[str], direct: list[str], via: dict[str, list[str]]) -> dict[str, Any]:
+    def mine_issue(self, it: dict[str, Any], shas: list[str], prs: list[int], hits: list[str], direct: list[str],
+                   via: dict[str, list[str]]) -> dict[str, Any]:
         num = it["number"]
-        rec = self.base_record(schema.KIND_ISSUE, str(num), it["html_url"])
-        shas: list[str] = []
-        prs: list[int] = []
-        tl = self.cfg["stage2"]["timeline"]
-        for ev in self.gh.paginate(endpoint(self.cfg, "github", "issue_timeline", repo=self.name, number=num)):
-            e = ev.get("event")
-            if e in tl["commit_events"] and ev.get("commit_id"):
-                shas.append(ev["commit_id"])
-            elif e == tl["crossref_event"]:
-                src = (ev.get("source") or {}).get("issue") or {}
-                repo_full = ((src.get("repository") or {}).get("full_name") or "").lower()
-                if "pull_request" in src and repo_full == self.name.lower():
-                    p = self.pr(src["number"])
-                    if p and p.get("merged_at"):
-                        prs.append(src["number"])
+        rec = self.base_record(schema.KIND_ISSUE, str(num), it["url"])
+        shas = list(shas)
         files: list[dict[str, Any]] = []
         for pn in sorted(set(prs)):
             files += self.pr_files(pn)
-            p = self.pr(pn) or {}
-            if p.get("merge_commit_sha"):
-                shas.append(p["merge_commit_sha"])
-            shas += [c["sha"] for c in self.pr_commits(pn)]
+            merge_sha = ((self.pr_meta(pn) or {}).get("mergeCommit") or {}).get("oid")
+            if merge_sha:
+                shas.append(merge_sha)
+            shas += self.pr_commits(pn)
         if not files:
             for sha in sorted(set(shas)):
                 files += self.commit_files(sha)
         rec.update({
-            "number": num, "title": it.get("title"), "body": it.get("body") or "", "labels": labels,
-            "created_at": it.get("created_at"), "closed_at": it.get("closed_at"), "merged_at": None,
+            "number": num, "title": it.get("title"), "body": it.get("body") or "", "labels": it["labels"],
+            "created_at": it.get("createdAt"), "closed_at": it.get("closedAt"), "merged_at": None,
             "matched_keywords": hits, "matched_keywords_direct": direct, "matched_via_alias": via,
             "linked_shas": sorted(set(shas)), "linked_prs": sorted(set(prs)),
             "linked_issues": [], "files": restrict_files(self.cfg, self.repo, files, self.aliases),
@@ -219,36 +275,38 @@ class RepoMiner:
     def mine_commits(self, already_linked: set[str]) -> list[dict[str, Any]]:
         s2 = self.cfg["stage2"]
         out: list[dict[str, Any]] = []
-        params = {"sha": self.repo.get("default_branch")}
-        for c in self.gh.paginate(endpoint(self.cfg, "github", "commits", repo=self.name), params, max_pages=s2["commit_scan_max_pages"]):
+        pages = s2["commit_scan_max_pages"]
+        limit = pages * self.cfg["github"]["per_page"] if pages else None  # keeps "pages of per_page commits" semantics
+        for c in self.local.log(self.repo["commit_sha"], limit):
             sha = c["sha"]
-            if sha in already_linked or (s2["skip_merge_commits"] and len(c.get("parents", [])) > 1):
+            if sha in already_linked or (s2["skip_merge_commits"] and len(c["parents"]) > 1):
                 continue
-            msg = (c.get("commit") or {}).get("message") or ""
+            msg = c["message"]
             hits, direct, via = self.keyword_hits(msg)
             if not hits:
                 continue
-            files = restrict_files(self.cfg, self.repo, self.commit_files(sha), self.aliases)
+            files = restrict_files(self.cfg, self.repo, self.local.commit_files(sha), self.aliases)
             if not any(f["language"] == schema.LANG_RUST for f in files):
                 continue  # must touch PyO3 files
             first = msg.split("\n", 1)
-            rec = self.base_record(schema.KIND_COMMIT, sha, c.get("html_url", ""))
+            rec = self.base_record(schema.KIND_COMMIT, sha, self.commit_url(sha))
             rec.update({
                 "number": None, "title": first[0], "body": first[1].strip() if len(first) > 1 else "", "labels": [],
-                "created_at": ((c.get("commit") or {}).get("author") or {}).get("date"), "closed_at": None, "merged_at": None,
+                "created_at": c["date"], "closed_at": None, "merged_at": None,
                 "matched_keywords": hits, "matched_keywords_direct": direct, "matched_via_alias": via,
                 "linked_shas": [sha], "linked_prs": [],
                 "linked_issues": closing_refs(self.cfg, msg), "files": files,
-                "commit_messages": [msg], "commit_dates": [((c.get("commit") or {}).get("author") or {}).get("date")],
+                "commit_messages": [msg], "commit_dates": [c["date"]],
             })
             out.append(rec)
         return out
 
     def run(self) -> list[dict[str, Any]]:
+        self.local.has(self.repo["commit_sha"])  # clone first (history is always scanned): a repo that cannot be cloned fails before spending API quota
         items = self.mine_items()
         linked = {s for r in items for s in r["linked_shas"]}
         commits = self.mine_commits(linked)
-        # attach commit messages/timestamps for linked SHAs (cached lookups)
+        # attach commit messages/timestamps for linked SHAs
         for r in items:
             for sha in r["linked_shas"][: self.cfg["stage2"]["max_commit_messages_per_item"]]:
                 c = self.commit(sha)
@@ -270,31 +328,51 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
     if not resume:
         out_path.unlink(missing_ok=True)
         alias_path.unlink(missing_ok=True)
-    for i, repo in enumerate(repos, 1):
-        key = repo["full_name"].lower()
-        if ck.is_done(key):
-            continue
+    todo = [r for r in repos if not ck.is_done(r["full_name"].lower())]
+    order = {r["full_name"].lower(): i for i, r in enumerate(repos)}
+    finished = 0
+
+    def mine(repo: dict[str, Any]):
+        """Worker (I/O only): returns (candidates, alias map, alias meta) or None on a transient failure."""
+        local = LazyLocal(cfg, repo["full_name"], repo.get("commit_sha"))  # cloned only if something needs it
         try:
-            amap, ameta = get_alias_map(cfg, gh, rcache, repo)
+            amap, ameta = get_alias_map(cfg, local, rcache, repo)
             hit = rcache.get("stage2", repo["full_name"])
             if hit is not None:
-                recs = hit["candidates"]
-            else:
-                recs = RepoMiner(cfg, gh, repo, AliasIndex(cfg, amap)).run()
-                rcache.put("stage2", repo["full_name"], {"candidates": recs, "repo_commit_sha": repo.get("commit_sha")})
+                return hit["candidates"], amap, ameta
+            recs = RepoMiner(cfg, gh, repo, AliasIndex(cfg, amap), local=local).run()
+            rcache.put("stage2", repo["full_name"], {"candidates": recs, "repo_commit_sha": repo.get("commit_sha")})
+            return recs, amap, ameta
         except ApiError as exc:
             log.error("stage2: %s failed (%s); will retry on resume", repo["full_name"], exc.status)
-            continue
+            return None
+        except GitError as exc:
+            log.error("stage2: %s failed (%s); will retry on resume", repo["full_name"], exc)
+            return None
+        finally:
+            if cfg["git"]["delete_after_mining"] and local.touched:
+                local.local().remove()
+
+    def record(repo: dict[str, Any], res) -> None:
+        """Caller thread: shared writes happen here, one repo at a time."""
+        nonlocal finished
+        if res is None:
+            return
+        recs, amap, ameta = res
         append_jsonl(out_path, recs)
         if amap or ameta.get("parse_error_files"):
             append_jsonl(alias_path, [{"repo": repo["full_name"], "aliases": amap, "meta": ameta}])
-        ck.mark_done(key)
-        log.info("stage2: [%d/%d] %s (%s stars) -> %d candidates", i, len(repos), repo["full_name"], repo.get("stars", "?"), len(recs))
+        ck.mark_done(repo["full_name"].lower())
+        finished += 1
+        log.info("stage2: [%d/%d] %s (%s stars) -> %d candidates", finished, len(todo), repo["full_name"], repo.get("stars", "?"), len(recs))
+
+    run_parallel(todo, mine, cfg["parallel"]["workers"]["stage2"], record)
     seen, rows = set(), []
     for r in read_jsonl(out_path):
         if r["id"] not in seen:
             seen.add(r["id"])
             rows.append(r)
+    rows.sort(key=lambda r: order.get(r["repo"].lower(), len(order)))  # repo order, independent of completion order
     write_jsonl(out_path, rows)
     rcache.write_stats("stage2", interim)
     rcache.write_stats("aliases", interim)

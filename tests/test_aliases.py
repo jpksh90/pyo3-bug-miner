@@ -87,45 +87,61 @@ def test_stage3_boundary_keyword_via_alias(cfg):
     assert why is None and ev["boundary_keywords_via_alias"] == {"PyRefMut": ["Guard"]}
 
 
-# ---- stage 2 end to end with a stub client
+# ---- stage 2 end to end: a real local git repository for sources/history, a GraphQL-only stub for issues
 class StubGH:
-    def __init__(self):
-        self.paths = []
+    """Serves one closed issue over GraphQL. Any REST call is a bug: sources and history must come from git."""
+
+    def graphql(self, query, variables=None):
+        page = {"hasNextPage": False, "endCursor": None}
+        if "orderBy" in query:
+            conn = "issues" if "issues(" in query else "pullRequests"
+            return {"data": {"repository": {conn: {"pageInfo": page, "nodes": [ISSUE] if conn == "issues" else []}}}}
+        if "timelineItems" in query:
+            nums = [int(n) for n in re.findall(r"\bi(\d+): issue", query)]
+            return {"data": {"repository": {f"i{n}": {"id": f"I_{n}", "number": n, "timelineItems": {"pageInfo": page, "nodes": []}} for n in nums}}}
+        return {"data": {"repository": {}}}
 
     def get(self, path, params=None, **kw):
-        self.paths.append(path)
-        ok = lambda d: {"status": 200, "data": d, "link": None}
-        if "git/trees/" in path:
-            return ok({"tree": [{"type": "blob", "path": "src/lib.rs", "size": 100}, {"type": "blob", "path": "target/x.rs", "size": 1}]})
-        if path.endswith("contents/src/lib.rs"):
-            return ok("use pyo3::prelude::*;\ntype Handle = Py<PyDict>;\n")
-        if re.search(r"/commits/\w+$", path):
-            return {"status": 404, "data": None, "link": None}
-        if path.endswith("/issues"):
-            return ok(ISSUES)
-        if path.endswith("/timeline"):
-            return ok([])
-        if path.endswith("/commits"):
-            return ok([])
-        return {"status": 404, "data": None, "link": None}
+        raise AssertionError(f"unexpected REST call: {path}")
 
-    def paginate(self, path, params=None, max_pages=None, list_key=None):
-        r = self.get(path, params)
-        yield from (r["data"] if r["status"] < 400 else [])
+    paginate = get
 
 
-ISSUES = [{"number": 1, "title": "Dropping a Handle crashes", "body": "no literal keyword here", "labels": [], "state": "closed",
-           "html_url": "u1", "created_at": "2024-01-01T00:00:00Z", "closed_at": "2024-01-02T00:00:00Z"}]
-REPO = {"full_name": "a/b", "commit_sha": "sha1", "default_branch": "main", "pyo3_manifests": ["Cargo.toml"]}
+ISSUE = {"id": "I_1", "number": 1, "title": "Dropping a Handle crashes", "body": "no literal keyword here", "url": "u1",
+         "createdAt": "2024-01-01T00:00:00Z", "closedAt": "2024-01-02T00:00:00Z", "stateReason": "COMPLETED",
+         "labels": {"nodes": []}}
+LIB = "use pyo3::prelude::*;\ntype Handle = Py<PyDict>;\n"
 
 
 @pytest.fixture
-def interim_repo(cfg):
+def world(cfg, tmp_path):
+    """(upstream git world, repos.jsonl record for a/b)"""
+    from tests.gitworld import Upstream
+
+    up = Upstream(tmp_path / "upstream")
+    cfg["git"]["clone_url_template"] = up.url_template
+    up.init("a/b")
+    sha = up.commit("a/b", "init", {"src/lib.rs": LIB, "target/x.rs": "type Bad = Py<PyAny>;\n"})
+    return up, {"full_name": "a/b", "commit_sha": sha, "default_branch": "main", "pyo3_manifests": ["Cargo.toml"]}
+
+
+@pytest.fixture
+def interim_repo(cfg, world):
     from pipeline.common import dir_for
 
     interim = dir_for(cfg, "interim")
-    write_jsonl(interim / "repos.jsonl", [REPO])
+    write_jsonl(interim / "repos.jsonl", [world[1]])
     return interim
+
+
+@pytest.fixture
+def tree_calls(monkeypatch):
+    from pipeline.common.gitrepo import LocalRepo
+
+    calls = []
+    orig = LocalRepo.tree
+    monkeypatch.setattr(LocalRepo, "tree", lambda self, ref: calls.append(ref) or orig(self, ref))
+    return calls
 
 
 def run2(cfg, gh):
@@ -133,20 +149,18 @@ def run2(cfg, gh):
 
 
 def test_stage2_detects_alias_only_issue(cfg, interim_repo):
-    gh = StubGH()
-    assert run2(cfg, gh)["candidates"] == 1
+    assert run2(cfg, StubGH())["candidates"] == 1
     c = read_jsonl(interim_repo / "candidates.jsonl")[0]
     assert c["matched_keywords"] == ["Py<T>"] and c["matched_keywords_direct"] == []
     assert c["matched_via_alias"] == {"Py<T>": ["Handle"]}
-    assert not any("target/x.rs" in p for p in gh.paths)                          # exclude_path_regexes
-    assert read_jsonl(interim_repo / "repo_aliases.jsonl")[0]["aliases"]["Handle"]["depth"] == 1
+    aliases = read_jsonl(interim_repo / "repo_aliases.jsonl")[0]["aliases"]
+    assert aliases["Handle"]["depth"] == 1 and "Bad" not in aliases                 # exclude_path_regexes skips target/
 
 
-def test_disabling_feature_restores_literal_behaviour(cfg, interim_repo):
+def test_disabling_feature_restores_literal_behaviour(cfg, interim_repo, tree_calls):
     cfg["aliases"]["enabled"] = False
-    gh = StubGH()
-    assert run2(cfg, gh)["candidates"] == 0
-    assert not any("git/trees" in p or "contents" in p for p in gh.paths)             # no extra API calls
+    assert run2(cfg, StubGH())["candidates"] == 0
+    assert tree_calls == []                                                          # no source scan at all
 
 
 def test_config_change_changes_results(cfg, interim_repo):
@@ -154,15 +168,25 @@ def test_config_change_changes_results(cfg, interim_repo):
     assert run2(cfg, StubGH())["candidates"] == 0
 
 
-def test_alias_map_cached_per_sha_and_reused(cfg, interim_repo):
+def test_alias_map_cached_per_sha_and_reused(cfg, interim_repo, world, tree_calls):
     run2(cfg, StubGH())
-    gh = StubGH()
-    run2(cfg, gh)
-    assert not any("git/trees" in p or "contents" in p for p in gh.paths)             # cache hit: zero scan calls
-    write_jsonl(interim_repo / "repos.jsonl", [{**REPO, "commit_sha": "sha2"}])        # new commit -> rescan
-    gh = StubGH()
-    run2(cfg, gh)
-    assert any("git/trees" in p for p in gh.paths)
+    assert len(tree_calls) == 1
+    run2(cfg, StubGH())
+    assert len(tree_calls) == 1                                                      # cache hit: no rescan
+    up, repo = world
+    repo["commit_sha"] = up.commit("a/b", "more", {"src/more.rs": "fn f() {}\n"})   # new commit -> rescan
+    write_jsonl(interim_repo / "repos.jsonl", [repo])
+    run2(cfg, StubGH())
+    assert len(tree_calls) == 2
+
+
+def test_stage2_makes_no_rest_calls_for_commit_history(cfg, interim_repo, world):
+    up, repo = world
+    repo["commit_sha"] = up.commit("a/b", "Fix PyRef panic", {"src/lib.rs": LIB + "fn f(x: PyRef<'_, T>) {}\n"})
+    write_jsonl(interim_repo / "repos.jsonl", [repo])
+    run2(cfg, StubGH())                                                              # StubGH.get raises on any REST call
+    kinds = {c["kind"] for c in read_jsonl(interim_repo / "candidates.jsonl")}
+    assert "commit" in kinds
 
 
 # ---- config validation

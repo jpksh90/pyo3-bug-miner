@@ -63,7 +63,9 @@ class TokenBucket:
 class TokenBucketThrottler(BaseThrottler):
     """Routes each request to a bucket by URL path prefix (e.g. the search API has its own, much smaller quota)."""
 
-    def __init__(self, default: TokenBucket, by_prefix: dict[str, TokenBucket] | None = None, active: bool = True):
+    def __init__(self, default: TokenBucket, by_prefix: dict[str, TokenBucket] | None = None, active: bool = True,
+                 max_concurrency: int = 0):
+        self._slots = threading.BoundedSemaphore(max_concurrency) if max_concurrency > 0 else None  # GitHub advises few concurrent requests
         self.default = default
         self.by_prefix = dict(by_prefix or {})
         self.active = active
@@ -85,10 +87,16 @@ class TokenBucketThrottler(BaseThrottler):
 
     @contextmanager
     def acquire(self, request: Any):
-        waited = self.bucket_for(request.url.path).acquire() if self.active else 0.0
-        if waited >= 1:
-            log.info("rate limiter: waited %.1fs before %s %s", waited, request.method, request.url.path)
-        yield
+        if self._slots:
+            self._slots.acquire()
+        try:
+            waited = self.bucket_for(request.url.path).acquire() if self.active else 0.0
+            if waited >= 1:
+                log.info("rate limiter: waited %.1fs before %s %s", waited, request.method, request.url.path)
+            yield
+        finally:
+            if self._slots:
+                self._slots.release()
 
     @asynccontextmanager
     async def async_acquire(self, request: Any):  # the pipeline is synchronous; kept to satisfy the interface
@@ -104,7 +112,8 @@ class TokenBucketThrottler(BaseThrottler):
         if rl["mode"] == "off":
             return None
         mk = lambda b: TokenBucket(b["rate_per_second"], b["burst"])  # noqa: E731
-        return cls(mk(rl["default"]), {rl["search_path_prefix"]: mk(rl["search"])}, active=rl["mode"] == "always")
+        return cls(mk(rl["default"]), {rl["search_path_prefix"]: mk(rl["search"])}, active=rl["mode"] == "always",
+                   max_concurrency=rl["max_concurrency"])
 
 
 class EngageOnRateLimit:

@@ -14,6 +14,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from .common.parallel import run_parallel
 from .common import Checkpoint, DiskCache, RepoCache, GitHubClient, HttpClient, ApiError, dir_for, endpoint, get_logger, reason
 from .common.jsonl import append_jsonl, read_jsonl, write_jsonl
 from .common.text import utcnow_iso
@@ -233,39 +234,47 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
     bs = cfg["github"]["graphql_batch_size"]
     known_crates = {s["crate"] for c in candidates for s in c["sources"] if s["source"] == schema.SRC_CRATES_IO}
     do_published = cfg["stage1"]["discovery"]["check_published"]
+    def evaluate(job: tuple[dict[str, Any], dict[str, Any] | None]) -> tuple[dict[str, Any] | None, str | None, bool]:
+        """Worker (I/O only): returns (record, exclusion reason, transient)."""
+        _, node = job
+        why = evaluate_metadata(cfg, node)
+        if why is not None:
+            return None, why, False
+        try:
+            rec, why = inspect_repo(cfg, gh, node)  # type: ignore[arg-type]
+            return rec, why, False
+        except ApiError as exc:
+            return None, reason(cfg, "stage1", "api_error", status=exc.status), True  # never cached: retried next run
+
+    def record(job: tuple[dict[str, Any], dict[str, Any] | None], res: tuple[dict[str, Any] | None, str | None, bool]) -> None:
+        """Caller thread: all shared writes (outputs, caches, checkpoint) happen here, one repo at a time."""
+        c, node = job
+        rec, why, transient = res
+        if rec:
+            rec["date_mined"] = mined
+            srcs = by_name[c["full_name"].lower()]["sources"]
+            rec["discovery_sources"] = sorted({x["source"] for x in srcs})
+            rec["discovery_details"] = srcs
+            if do_published:
+                check_published(cfg, crates, rec, known_crates)
+            else:
+                rec["crates_io_crates"], rec["published_on_crates_io"] = [], None
+            append_jsonl(inc_path, [rec])
+            rcache.put("stage1", c["full_name"], {"record": rec, "reason": None})
+        else:
+            stars = (node or {}).get("stargazerCount")
+            append_jsonl(exc_path, [{"full_name": c["full_name"], "stars": stars, "reason": why}])
+            if not transient:
+                rcache.put("stage1", c["full_name"], {"record": None, "reason": why, "stars": stars})
+        log.info("stage1: %s (%s stars) %s", c["full_name"], (node or {}).get("stargazerCount", "?"),
+                 "included" if rec else f"excluded: {why}")
+        ck.mark_done(c["full_name"].lower())
+
+    workers = cfg["parallel"]["workers"]["stage1"]
     for i in range(0, len(todo), bs):
         batch = todo[i : i + bs]
         meta = fetch_metadata(cfg, gh, [c["full_name"] for c in batch])
-        for c in batch:
-            node = meta.get(c["full_name"].lower())
-            why = evaluate_metadata(cfg, node)
-            rec = None
-            transient = False
-            if why is None:
-                try:
-                    rec, why = inspect_repo(cfg, gh, node)  # type: ignore[arg-type]
-                except ApiError as exc:
-                    why = reason(cfg, "stage1", "api_error", status=exc.status)
-                    transient = True  # never cached: retried next run
-            if rec:
-                rec["date_mined"] = mined
-                srcs = by_name[c["full_name"].lower()]["sources"]
-                rec["discovery_sources"] = sorted({x["source"] for x in srcs})
-                rec["discovery_details"] = srcs
-                if do_published:
-                    check_published(cfg, crates, rec, known_crates)
-                else:
-                    rec["crates_io_crates"], rec["published_on_crates_io"] = [], None
-                append_jsonl(inc_path, [rec])
-                rcache.put("stage1", c["full_name"], {"record": rec, "reason": None})
-            else:
-                stars = (node or {}).get("stargazerCount")
-                append_jsonl(exc_path, [{"full_name": c["full_name"], "stars": stars, "reason": why}])
-                if not transient:
-                    rcache.put("stage1", c["full_name"], {"record": None, "reason": why, "stars": stars})
-            log.info("stage1: %s (%s stars) %s", c["full_name"], (node or {}).get("stargazerCount", "?"),
-                     "included" if rec else f"excluded: {why}")
-            ck.mark_done(c["full_name"].lower())
+        run_parallel([(c, meta.get(c["full_name"].lower())) for c in batch], evaluate, workers, record)
         log.info("stage1: %d/%d repositories evaluated", min(i + bs, len(todo)), len(todo))
 
     # dedupe (a crash between append and checkpoint could duplicate a row)
