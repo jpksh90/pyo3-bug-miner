@@ -19,7 +19,7 @@ export OPENAI_API_KEY=...
 uv sync
 ```
 
-`./miner <command>` runs the pipeline from the project's virtualenv (it runs `uv sync` first if there is none), so `uv run` is not needed. The examples below use it.
+`./miner <command>` runs `uv sync` and then `uv run pyo3-bug-miner`, so you never type `uv run` yourself. The examples below use it.
 
 ## Configure
 

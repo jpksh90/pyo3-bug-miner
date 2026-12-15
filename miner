@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
 # Run the pipeline without typing `uv run`: ./miner <subcommand> [options]   e.g. ./miner doctor, ./miner run --stages 1-2
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PY="$ROOT/.venv/bin/python"
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [[ ! -x "$PY" ]]; then
-  echo "miner: no virtualenv yet, running 'uv sync' first..." >&2
-  (cd "$ROOT" && uv sync)
-fi
-
-cd "$ROOT"
-exec "$PY" -m pipeline.cli "$@"
+uv sync --quiet
+exec uv run --no-sync pyo3-bug-miner "$@"
