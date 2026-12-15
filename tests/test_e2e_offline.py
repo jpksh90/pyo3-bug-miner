@@ -145,6 +145,8 @@ def test_offline_pipeline_end_to_end(cfg):
                                 "repos_excluded": 2, "cache_hits": 0, "fresh_fetches": 3}
     repo = read_jsonl(Path(cfg["paths"]["interim_dir"]) / "repos.jsonl")[0]
     assert repo["discovery_sources"] == ["code_search", "crates.io"]
+    assert repo["stars"] == 50
+    assert {r["full_name"]: r["stars"] for r in read_jsonl(Path(cfg["paths"]["interim_dir"]) / "repos_excluded.jsonl")} == {"bob/oldlib": 3, "carol/forked": 50}
     assert repo["published_on_crates_io"] is True and repo["crate_names"] == ["fastlib"]
     assert counts["s2"]["candidates"] == 4  # issue 1, PR 2, issue 4, keyword commit abc
     assert counts["s3"] == {"candidates": 4, "deduplicated_bugs": 3, "filtered_kept": 2, "filtered_excluded": 1}
@@ -155,12 +157,14 @@ def test_offline_pipeline_end_to_end(cfg):
     reasons = {r["candidate_id"] or r["repo"]: r["reason"] for r in read(final / "exclusions.csv")}
     assert "fork" in reasons["carol/forked"] and "stars" in reasons["bob/oldlib"]
     assert "no fix diff" in reasons["alice/fastlib#issue-4"]
+    stars = {r["candidate_id"] or r["repo"]: r["repo_stars"] for r in read(final / "exclusions.csv")}
+    assert stars["bob/oldlib"] == "3" and stars["alice/fastlib#issue-4"] == "50"  # repo-, candidate- and bug-level rows
     assert "merged into alice/fastlib#pr-2" in reasons["alice/fastlib#issue-1"]
 
     bugs = {b["bug_id"]: b for b in read(final / "bugs.csv")}
     pr = bugs["alice/fastlib#pr-2"]
     assert pr["category"] == "category_a" and pr["sub_category"] == "sub_a1" and pr["confidence"] == "medium"
-    assert "issues/1" in pr["issue_urls"] and pr["repo_commit_sha_at_mining"] == "sha-fastlib"
+    assert pr["repo_stars"] == "50" and "issues/1" in pr["issue_urls"] and pr["repo_commit_sha_at_mining"] == "sha-fastlib"
     com = bugs["alice/fastlib#commit-abc"]
     assert com["category"] == "unclassified/other" and com["classifier_model_served"] == "gpt-test-1"
     assert [r["proposed_category"] for r in read(final / "proposed_categories.csv")] == ["brand_new"]

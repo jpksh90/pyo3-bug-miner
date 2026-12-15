@@ -169,8 +169,11 @@ def run(cfg: dict[str, Any], resume: bool = True) -> dict[str, int]:
     interim, final = dir_for(cfg, "interim"), dir_for(cfg, "final")
     cands = read_jsonl(interim / "candidates.jsonl")
     exclusions: list[dict[str, Any]] = []
+    stars = {r["full_name"].lower(): r.get("stars")
+             for p in ("repos.jsonl", "repos_excluded.jsonl") for r in read_jsonl(interim / p)}
     for r in read_jsonl(interim / "repos_excluded.jsonl"):
-        exclusions.append({"level": schema.LEVEL_REPO, "stage": schema.STAGE_REPOS, "repo": r["full_name"], "candidate_id": "",
+        exclusions.append({"level": schema.LEVEL_REPO, "stage": schema.STAGE_REPOS, "repo": r["full_name"],
+                           "repo_stars": r.get("stars"), "candidate_id": "",
                            "kind": "repo", "url": fmt(cfg["stage1"]["repo_url_template"], repo=r["full_name"]), "title": "", "reason": r["reason"]})
     groups = group_candidates(cands)
     alias_maps = {r["repo"].lower(): r["aliases"] for r in read_jsonl(interim / "repo_aliases.jsonl")}
@@ -186,14 +189,15 @@ def run(cfg: dict[str, Any], resume: bool = True) -> dict[str, int]:
         bug = merge_group(cfg, g)
         for c in g:
             if c["id"] != bug["bug_id"]:
-                exclusions.append({"level": schema.LEVEL_CANDIDATE, "stage": schema.STAGE_DEDUPE, "repo": c["repo"], "candidate_id": c["id"],
+                exclusions.append({"level": schema.LEVEL_CANDIDATE, "stage": schema.STAGE_DEDUPE, "repo": c["repo"], "repo_stars": stars.get(c["repo"].lower()), "candidate_id": c["id"],
                                    "kind": c["kind"], "url": c["url"], "title": c.get("title"),
                                    "reason": reason(cfg, "stage3", "duplicate", primary=bug["bug_id"])})
         why, ev = evaluate_bug(cfg, bug, index_for(bug["repo"]))
+        bug["repo_stars"] = stars.get(bug["repo"].lower())
         bug["evidence"] = ev
         bug["matched_via_alias"] = merge_via(bug["matched_via_alias"], ev.get("boundary_keywords_via_alias"))
         if why:
-            exclusions.append({"level": schema.LEVEL_BUG, "stage": schema.STAGE_FILTER, "repo": bug["repo"], "candidate_id": bug["bug_id"],
+            exclusions.append({"level": schema.LEVEL_BUG, "stage": schema.STAGE_FILTER, "repo": bug["repo"], "repo_stars": bug["repo_stars"], "candidate_id": bug["bug_id"],
                                "kind": schema.LEVEL_BUG, "url": bug["url"], "title": bug["title"], "reason": why})
         else:
             kept.append(bug)

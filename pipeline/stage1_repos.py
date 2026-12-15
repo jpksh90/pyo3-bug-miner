@@ -226,7 +226,7 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
             rec["discovery_details"] = srcs
             append_jsonl(inc_path, [rec])
         else:
-            append_jsonl(exc_path, [{"full_name": c["full_name"], "reason": hit["reason"]}])
+            append_jsonl(exc_path, [{"full_name": c["full_name"], "stars": hit.get("stars"), "reason": hit["reason"]}])
         ck.mark_done(key)
     if len(todo) < len(candidates):
         log.info("stage1: %d repositories reused from cache, %d to fetch", rcache.hits.get("stage1", 0), len(todo))
@@ -259,9 +259,12 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
                 append_jsonl(inc_path, [rec])
                 rcache.put("stage1", c["full_name"], {"record": rec, "reason": None})
             else:
-                append_jsonl(exc_path, [{"full_name": c["full_name"], "reason": why}])
+                stars = (node or {}).get("stargazerCount")
+                append_jsonl(exc_path, [{"full_name": c["full_name"], "stars": stars, "reason": why}])
                 if not transient:
-                    rcache.put("stage1", c["full_name"], {"record": None, "reason": why})
+                    rcache.put("stage1", c["full_name"], {"record": None, "reason": why, "stars": stars})
+            log.info("stage1: %s (%s stars) %s", c["full_name"], (node or {}).get("stargazerCount", "?"),
+                     "included" if rec else f"excluded: {why}")
             ck.mark_done(c["full_name"].lower())
         log.info("stage1: %d/%d repositories evaluated", min(i + bs, len(todo)), len(todo))
 

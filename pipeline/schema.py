@@ -20,9 +20,9 @@ STAGE1_REASON_CODES = ["not_found", "private", "fork", "archived", "min_stars", 
                        "tree_unreadable", "no_rust", "no_python", "no_dependency", "api_error"]
 STAGE3_REASON_CODES = ["no_diff", "no_rust", "no_binding", "no_boundary", "duplicate"]
 
-EXCLUSION_FIELDS = ["level", "stage", "repo", "candidate_id", "kind", "url", "title", "reason"]
+EXCLUSION_FIELDS = ["level", "stage", "repo", "repo_stars", "candidate_id", "kind", "url", "title", "reason"]
 BUG_FIELDS = [
-    "bug_id", "repo", "url", "issue_urls", "pr_urls", "linked_shas", "repo_commit_sha_at_mining", "title",
+    "bug_id", "repo", "repo_stars", "url", "issue_urls", "pr_urls", "linked_shas", "repo_commit_sha_at_mining", "title",
     "created_at", "closed_at", "merged_at", "matched_keywords", "matched_via_alias", "category", "sub_category", "confidence",
     "justification", "other_reason", "classifier_model", "classifier_model_served", "prompt_sha256", "classified_at",
 ]

@@ -289,7 +289,7 @@ def run(cfg: dict[str, Any], resume: bool = True, gh: GitHubClient | None = None
         if amap or ameta.get("parse_error_files"):
             append_jsonl(alias_path, [{"repo": repo["full_name"], "aliases": amap, "meta": ameta}])
         ck.mark_done(key)
-        log.info("stage2: [%d/%d] %s -> %d candidates", i, len(repos), repo["full_name"], len(recs))
+        log.info("stage2: [%d/%d] %s (%s stars) -> %d candidates", i, len(repos), repo["full_name"], repo.get("stars", "?"), len(recs))
     seen, rows = set(), []
     for r in read_jsonl(out_path):
         if r["id"] not in seen:
