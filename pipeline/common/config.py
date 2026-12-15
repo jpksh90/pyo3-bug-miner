@@ -42,7 +42,7 @@ _SPEC: list[tuple[str, str]] = [
     ("github.rate_limit.mode", "str"), ("github.rate_limit.search_path_prefix", "str"), ("github.rate_limit.max_concurrency", "int"),
     ("git.executable", "str"), ("git.clone_dir", "str"), ("git.clone_url_template", "str"), ("git.clone_args", "strlist"),
     ("git.timeout_seconds", "num"), ("git.fetch_batch_size", "int"), ("git.pr_ref_template", "str"), ("git.empty_tree", "str"),
-    ("git.delete_after_mining", "bool"), ("git.diff.context_lines", "int"), ("git.diff.find_renames", "bool"), ("git.status_names", "dict"),
+    ("git.delete_after_mining", "bool"), ("git.diff.context_lines", "int"), ("git.diff.inter_hunk_context", "int"), ("git.diff.find_renames", "bool"), ("git.status_names", "dict"),
     ("parallel.workers.stage1", "int"), ("parallel.workers.stage2", "int"), ("parallel.workers.stage4", "int"),
     ("github.rate_limit.default.rate_per_second", "num"), ("github.rate_limit.default.burst", "int"),
     ("github.rate_limit.search.rate_per_second", "num"), ("github.rate_limit.search.burst", "int"),

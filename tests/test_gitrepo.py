@@ -109,3 +109,18 @@ def test_ensure_recovers_from_a_corrupt_clone(cfg, world):
     lr = local(cfg).ensure(s["c3"])
     (lr.path / "HEAD").write_text("garbage")
     assert local(cfg).ensure(s["c3"]).has(s["c3"])
+
+
+def test_inter_hunk_context_merges_hunks_one_line_apart(cfg, tmp_path):
+    up = Upstream(tmp_path / "u3")
+    cfg["git"]["clone_url_template"] = up.url_template
+    up.init("o/h")
+    body = [f"line{i}\n" for i in range(30)]
+    base = up.commit("o/h", "base", {"a.rs": "".join(body)})
+    changed = list(body)
+    changed[5], changed[13] = "CHANGED5\n", "CHANGED13\n"  # with 3 lines of context the hunks end 1 line short of touching
+    head = up.commit("o/h", "two edits", {"a.rs": "".join(changed)})
+    hunks = lambda: local(cfg, "o/h").ensure(head).diff_files(base, head)[0]["patch"].count("\n@@ -") + 1
+    assert hunks() == 1  # configured inter_hunk_context=1: one hunk, as GitHub renders it
+    cfg["git"]["diff"]["inter_hunk_context"] = 0
+    assert hunks() == 2  # plain git default

@@ -171,7 +171,9 @@ class LocalRepo:
     def diff_files(self, old: str, new: str) -> list[dict[str, Any]]:
         """Changed files between two trees, in GitHub's REST "files" shape."""
         d = self.g["diff"]
-        base = ["diff", "--no-color", "--no-ext-diff", f"-U{d['context_lines']}"] + (["-M"] if d["find_renames"] else [])
+        base = ["diff", "--no-color", "--no-ext-diff", f"-U{d['context_lines']}", f"--inter-hunk-context={d['inter_hunk_context']}"]
+        if d["find_renames"]:
+            base.append("-M")
         status = self._run(*base, "--name-status", "-z", old, new).split(b"\0")
         numstat = self._run(*base, "--numstat", "-z", old, new).split(b"\0")
         patch = self._text(*base, old, new)

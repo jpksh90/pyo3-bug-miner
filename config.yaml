@@ -257,6 +257,7 @@ git:                                 # local clones: commit history, diffs and f
   delete_after_mining: false         # true = remove each clone once its repository has been mined (saves disk)
   diff:
     context_lines: 3
+    inter_hunk_context: 1            # merges hunks closer than this many lines; 1 reproduces GitHub's hunk grouping
     find_renames: true
   status_names: {A: added, M: modified, D: removed, R: renamed, C: copied, T: changed}   # git letter -> GitHub status
 
