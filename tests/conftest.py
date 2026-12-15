@@ -20,6 +20,7 @@ def cfg(tmp_path):
     c["paths"]["categories_file"] = str(ROOT / "categories.yaml")
     c["crates_io"]["min_interval_seconds"] = 0
     c["stage4"]["batch_size"] = 1
+    c["github"]["rate_limit"]["mode"] = "off"  # tests must not sleep; the limiter has its own tests
     return c
 
 

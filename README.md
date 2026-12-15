@@ -28,7 +28,7 @@ All settings live in `config.yaml` (every key is validated on load; errors list 
 | `researcher`, `paths` | name; `raw_dir`, `interim_dir`, `final_dir`, `categories_file` |
 | `restart` | `stage_files` (outputs cleared per stage), `always_files`, `archive_dir`, `timestamp_format`, `archive_by_default` |
 | `cache` | `enabled`, `path`, `ttl_days` (`null` = never expire): persistent repository cache |
-| `github` | `token_env`, endpoints, timeouts/retries, rate-limit handling |
+| `github` | `token_env`, endpoints, timeouts/retries, token-bucket pacing after a rate-limit response (`rate_limit.mode`) |
 | `aliases` | alias-aware matching: `enabled`, `engine` (`tree_sitter` or `regex`), `fallback_to_regex`, `name_fallback`, `tree_sitter` (grammar, node kinds, field names, path keywords), `ref`, `max_depth`, `definitions` (regex-engine patterns for `type X = ..;`, `use .. as X;`, newtypes), `canonical` (PyO3 names → keywords/markers, `builtin` equivalences such as `PyObject`), `text_ignore_names`, `ignore_names`, `apply_to` |
 | `stage1` | `min_stars`, `last_commit_after`, `discovery.*` (crates.io, code search, repo search, `extra_repos` file with one `owner/name` per line; each source has `enabled`) |
 | `stage2` | `keywords` for issues/PRs/commits, closing-keyword regex, PyO3 file markers |

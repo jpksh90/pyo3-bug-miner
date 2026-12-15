@@ -14,6 +14,7 @@ from githubkit.retry import RetryChainDecision, RetryRateLimit, RetryServerError
 from .cache import DiskCache, cache_key
 from .config import endpoint
 from .log import get_logger
+from .token_bucket import EngageOnRateLimit, TokenBucketThrottler
 
 log = get_logger()
 
@@ -177,10 +178,11 @@ class GitHubClient:
             log.warning("%s is not set; unauthenticated GitHub access is heavily rate limited", g["token_env"])
         self.has_token = bool(token)
         retries = g["max_retries"]
+        throttler = TokenBucketThrottler.from_cfg(cfg)
         self._gh = GitHub(
             token or None, base_url=g["api_url"], user_agent=g["user_agent"], timeout=g["timeout_seconds"],
-            transport=transport, http_cache=False,
-            auto_retry=RetryChainDecision(RetryRateLimit(retries), RetryServerError(retries)),
+            transport=transport, http_cache=False, throttler=throttler,
+            auto_retry=EngageOnRateLimit(RetryChainDecision(RetryRateLimit(retries), RetryServerError(retries)), throttler),
         )
         self.cfg = cfg
         self.base_headers = {"Accept": g["accept_header"], "X-GitHub-Api-Version": g["api_version"]}
